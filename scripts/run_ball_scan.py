@@ -119,10 +119,12 @@ def make_detector(width: int, *, half: bool = False):  # noqa: ANN201 - closure 
 
     def detector(image: np.ndarray, imgsz: int, origin: tuple[int, int]) -> list[tuple]:
         out: list[tuple] = []
+        predict_kwargs = {"imgsz": imgsz, "conf": 0.05, "verbose": False}
+        if half:
+            # Only pass half=True when explicitly requested: ultralytics 8.4 warns on every call if half= is passed.
+            predict_kwargs["half"] = True
         for model, classes in ((coco, [COCO_BALL_CLASS]), (world, None)):
-            result = model.predict(
-                image, imgsz=imgsz, conf=0.05, classes=classes, half=half, verbose=False
-            )[0]
+            result = model.predict(image, classes=classes, **predict_kwargs)[0]
             for box in result.boxes:
                 x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
                 out.append(
