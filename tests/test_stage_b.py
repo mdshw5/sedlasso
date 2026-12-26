@@ -366,6 +366,19 @@ def test_team_clustering_keeps_unsaturated_real_team_when_outliers_are_tiny() ->
     assert teams.get(200) == -1 and teams.get(201) == -1
 
 
+def test_speeds_measure_normal_jogging_at_15_fps() -> None:
+    """At 15 fps, a 3 m/s (10.8 km/h) jog moves only 0.20 m per frame - a 1-frame 0.35 m floor zeroed it out."""
+    from soccer_analytics.analysis.stage_b import _speeds
+
+    t = np.arange(30, dtype=np.float64) / 15.0  # 2 s at 15 fps
+    xy = np.column_stack([3.0 * t, np.zeros_like(t)])  # steady 3.0 m/s = 10.8 km/h
+    sigma = np.full(len(t), 0.15)
+    speeds = _speeds(xy, t, sigma)
+    moving = speeds[speeds > 0.5]
+    assert len(moving) >= 20
+    assert np.median(moving) == pytest.approx(10.8, abs=0.5)
+
+
 def test_a_clean_match_does_not_report_weak_labels() -> None:
     """The synthetic kits are plainly separable, so a note about weakly separated colors would be crying wolf.
 

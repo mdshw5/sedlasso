@@ -46,6 +46,7 @@ MIN_KIT_OBSERVATIONS = 6
 SPEED_PERCENTILE = 95
 MAX_PLAUSIBLE_SPEED_KMH = 36.0  # faster than any human sprint: a meter of far-side error, not a real speed
 MAX_GAP_FOR_DISTANCE_S = 1.0  # movement across a longer unobserved gap is unknown; do not invent it as distance
+SPEED_WINDOW_S = 0.5  # look-back window for player speed (avoids 15 fps fixed-floor truncation of jogs/runs)
 _UNREACHABLE = 1e6  # cost above the gate: used to forbid an assignment rather than to rank it
 _UNMATCHED_COST = 1e6  # cost of leaving a fragment unjoined; above any real join's cost, so joins are preferred
 
@@ -652,23 +653,30 @@ def _team_assignment(
 
 
 def _speeds(xy: np.ndarray, time: np.ndarray, sigma_m: np.ndarray) -> np.ndarray:
-    """Per-observation speed in km/h, using each step's own displacement uncertainty and a physical cap.
+    """Per-observation speed in km/h over a ~0.5 s look-back window, using measurement uncertainty and a cap.
 
-    A step across a gap longer than ``MAX_GAP_FOR_DISTANCE_S`` is not reported as movement at all: the player was
-    not seen in between, so whatever they did is unknown - counting the straight-line jump as distance would invent
-    a sprint. The same rule governs the distance sums in ``build_tracks``.
+    Using adjacent 1-frame steps at 15 fps (0.067 s) against a fixed 0.35 m noise floor zeroed out every walk,
+    jog, and run slower than 18.9 km/h, leaving only 19-36 km/h entries (inflating team mean speed to ~27 km/h).
+    Measuring net displacement over ~0.5 s keeps normal movement cleanly above the noise floor while still
+    skipping gaps longer than ``MAX_GAP_FOR_DISTANCE_S``.
     """
-    if len(time) < 2:
-        return np.zeros(len(time))
-    step = np.linalg.norm(np.diff(xy, axis=0), axis=1)
-    gap = np.diff(time)
-    dt = np.clip(gap, 1e-3, None)
-    observed = gap <= MAX_GAP_FOR_DISTANCE_S
-    noise = np.hypot(sigma_m[:-1], sigma_m[1:])
-    speed = (step / dt) * 3.6
-    # Only report a speed when the displacement is meaningfully larger than the measurement noise of the two points.
-    speed = np.where(observed & (step > np.maximum(0.35, noise)), speed, 0.0)
-    return np.concatenate([[0.0], np.clip(speed, 0.0, MAX_PLAUSIBLE_SPEED_KMH)])
+    n = len(time)
+    if n < 2:
+        return np.zeros(n, dtype=np.float64)
+    out = np.zeros(n, dtype=np.float64)
+    j = 0
+    for i in range(1, n):
+        target = float(time[i]) - SPEED_WINDOW_S
+        while j + 1 < i and float(time[j + 1]) <= target:
+            j += 1
+        dt = float(time[i] - time[j])
+        if dt <= 0.0 or dt > MAX_GAP_FOR_DISTANCE_S:
+            continue
+        step = float(np.linalg.norm(xy[i] - xy[j]))
+        noise = float(np.hypot(sigma_m[j], sigma_m[i]))
+        if step > max(0.35, noise):
+            out[i] = min((step / dt) * 3.6, MAX_PLAUSIBLE_SPEED_KMH)
+    return out
 
 
 def build_tracks(
