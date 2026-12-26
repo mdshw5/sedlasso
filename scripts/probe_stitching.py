@@ -285,12 +285,18 @@ def main() -> int:
         segment = load_segment(segment_dir)
         print(f"loaded segment: {len(segment.time)} frames in {time.time() - started:.0f}s", flush=True)
         cal_path = segment_dir.parent.parent / "calibration.json"
+        match_path = segment_dir.parent.parent / "match.json"
+        pitch_l, pitch_w = 100.0, 64.0
+        if match_path.exists():
+            mdata = json.loads(match_path.read_text())
+            pitch_l = float(mdata.get("pitch_length_m") or pitch_l)
+            pitch_w = float(mdata.get("pitch_width_m") or pitch_w)
         calibration = PitchCalibration.from_json(json.loads(cal_path.read_text()))
         detections = project_segment(segment, calibration)
-        keep = on_pitch_mask(detections, 100.0, 64.0)
+        keep = on_pitch_mask(detections, pitch_l, pitch_w)
         started = time.time()
         assignment = stage_b._track_people(detections, keep)
-        print(f"online pass: {len(assignment.tracks)} fragments in {time.time() - started:.0f}s", flush=True)
+        print(f"online pass ({pitch_l:g}x{pitch_w:g}m): {len(assignment.tracks)} fragments in {time.time() - started:.0f}s", flush=True)
         bundle = {
             "frame": detections.frame,
             "time": detections.time,

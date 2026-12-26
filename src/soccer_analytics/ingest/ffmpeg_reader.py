@@ -199,19 +199,42 @@ class FFmpegFrameReader:
         raise FFmpegError(f"ffmpeg could not decode {self.path}: {last_error}")
 
 
-def grab_frame(path: str | Path, time_s: float, *, width: int = 1600) -> np.ndarray | None:
-    """Decodes a single frame near ``time_s`` (for browsing/calibration, not for analysis).
+def grab_frame(path: str | Path, time_s: float, *, width: int = 1600, prefer_gpu: bool = True) -> np.ndarray | None:
+    """Decodes the single frame at ``time_s`` (for browsing, calibration stills and crop checks).
 
     A ``game.json`` manifest resolves through the clip-aware source, so a frame anywhere in a never-merged game
     is one containing-clip seek - the same cost as it was against the old combined file.
+
+    Decodes directly with ``-frames:v 1`` rather than ``-vf fps=2.0``: the ``fps`` filter outputs the midpoint of
+    each 0.5 s bucket, shifting moving players by up to +0.25 s (3-4 frames at 15 fps) relative to ``open_reader``
+    and detection boxes.
     """
     if Path(path).name == "game.json":
         from soccer_analytics.ingest.source import grab_source_frame  # noqa: PLC0415 - breaks an import cycle
 
         return grab_source_frame(path, time_s, width=width)
-    reader = FFmpegFrameReader(path, fps=2.0, width=width, start_s=max(0.0, time_s), duration_s=1.2)
-    for _t, frame in reader.frames():
-        return frame
+    path = Path(path)
+    probe = probe_video(path)
+    out_width = _even(width)
+    out_height = _even(out_width * probe.height / probe.width)
+    frame_bytes = out_width * out_height * 3
+    seek = max(0.0, float(time_s))
+    modes = [True, False] if prefer_gpu else [False]
+    for use_gpu in modes:
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        if use_gpu:
+            command += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        command += ["-ss", f"{seek:.3f}", "-i", str(path), "-an", "-frames:v", "1"]
+        if use_gpu:
+            video_filter = f"scale_cuda={out_width}:{out_height},hwdownload,format=nv12,format=bgr24"
+        else:
+            video_filter = f"scale={out_width}:{out_height}"
+        command += ["-vf", video_filter, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        result = subprocess.run(command, capture_output=True)
+        if result.returncode == 0 and len(result.stdout) >= frame_bytes:
+            return np.frombuffer(result.stdout[:frame_bytes], dtype=np.uint8).reshape(
+                out_height, out_width, 3
+            ).copy()
     return None
 
 

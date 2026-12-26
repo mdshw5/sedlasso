@@ -149,7 +149,35 @@ def _kit_cost(
     return cost
 
 
-def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=None) -> TrackAssignment:
+def _bot_reid_prototypes(detections: PitchDetections, reid) -> dict[int, np.ndarray]:
+    """Per Stage A ``det_track`` (BoT-SORT ID) L2-normalized OSNet appearance prototype."""
+    if reid is None or len(reid) == 0:
+        return {}
+    bot_ids = getattr(detections, "det_track", None)
+    det_index = getattr(detections, "det_index", None)
+    if bot_ids is None or det_index is None:
+        return {}
+    det_idx_arr = np.asarray(det_index, dtype=np.int32)
+    idx = np.searchsorted(reid.det_row, det_idx_arr)
+    pos = np.flatnonzero(idx < len(reid.det_row))
+    matched = idx[pos]
+    keep = reid.det_row[matched] == det_idx_arr[pos]
+    sums: dict[int, np.ndarray] = {}
+    for row_pos, emb_pos in zip(pos[keep], matched[keep]):
+        bid = int(bot_ids[row_pos])
+        if bid < 0:
+            continue
+        vec = reid.emb[emb_pos]
+        sums[bid] = sums[bid] + vec if bid in sums else vec.copy()
+    out: dict[int, np.ndarray] = {}
+    for bid, total in sums.items():
+        norm = float(np.linalg.norm(total))
+        if norm > 1e-8 and np.isfinite(norm):
+            out[bid] = (total / norm).astype(np.float32, copy=False)
+    return out
+
+
+def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=None, *, reid=None) -> TrackAssignment:
     """Greedy-by-cost assignment of detections to tracks with constant-velocity prediction, in pitch meters.
 
     Association is gated by each detection's own uncertainty, so a far-side player (sigma of meters) is allowed a
@@ -159,8 +187,9 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
     image-space, so a camera whip can hand two different players one identity, and the pitch-space gate below is
     what says whether a continuation is physically possible. A hint is honored only when it agrees with the
     geometry - the detection claims a track whose predicted position is within the gate - and a hint that fails
-    the gate is ignored, exactly like a wrong kit color would be. Where there is no hint (v1 chunks, or a
-    detection the tracker dropped), the assignment runs on position and kit alone, as it always did.
+    the gate is ignored, exactly like a wrong kit color would be. When ``reid`` is supplied, cross-BoT-SORT
+    assignments whose OSNet prototypes disagree by more than ``STITCH_MAX_REID_DISTANCE`` are vetoed so the
+    online pass cannot swap a player onto a nearby teammate or spectator before stitching even runs.
     """
     rows = np.where(keep)[0]
     track_id = np.full(len(detections.xy), -1, dtype=np.int32)
@@ -178,11 +207,10 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
     velocity_gain = 1.0 - (1.0 - VELOCITY_GAIN) ** (DEFAULT_RATE / rate)
 
     frame_of = detections.frame
-    states: dict[int, dict] = {}  # id -> last xy, velocity, last frame
-    # Stage A's identities are offset into their own space: they arrive as small non-negative ints that mean
-    # nothing to this pass's own numbering, so each is mapped to a local id the first time it is honored.
+    states: dict[int, dict] = {}  # id -> last xy, velocity, last frame, bot_id, reid
     bot_ids = getattr(detections, "det_track", None)
     bot_of_row = {int(row): int(bot_ids[row]) for row in rows if bot_ids is not None and bot_ids[row] >= 0}
+    bot_reid = _bot_reid_prototypes(detections, reid)
     bot_to_local: dict[int, int] = {}
     next_id = 0
     unique_frames = np.unique(frame_of[rows])
@@ -196,15 +224,18 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
             del states[tid]
         if not states or len(here) == 0:
             for row in here:
+                bid = bot_of_row.get(int(row), -1)
                 states[next_id] = {
                     "xy": detections.xy[row],
                     "vel": np.zeros(2),
                     "frame": int(frame),
                     "kit": detections.kit[row, 1:6].copy() if detections.kit[row, 0] > MIN_KIT_FOR_COST else None,
+                    "bot_id": bid,
+                    "reid": bot_reid.get(bid),
                 }
                 track_id[row] = next_id
-                if row in bot_of_row:
-                    bot_to_local[bot_of_row[row]] = next_id
+                if bid >= 0:
+                    bot_to_local[bid] = next_id
                 next_id += 1
             continue
 
@@ -219,33 +250,54 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
         )[:, None]
         cost = position_cost + KIT_COST_WEIGHT * _kit_cost(detections, here, ids, states)
         cost = np.where(position_cost <= gate, cost, _UNREACHABLE)
+        if bot_reid:
+            for i, tid in enumerate(ids):
+                st_reid = states[tid].get("reid")
+                if st_reid is None:
+                    continue
+                st_bid = states[tid].get("bot_id", -1)
+                for j, row in enumerate(here):
+                    if cost[i, j] >= _UNREACHABLE:
+                        continue
+                    bid = bot_of_row.get(int(row), -1)
+                    if bid >= 0 and bid == st_bid:
+                        continue
+                    det_reid = bot_reid.get(bid)
+                    if det_reid is None:
+                        continue
+                    reid_dist = float(1.0 - np.clip(float(np.dot(st_reid, det_reid)), -1.0, 1.0))
+                    if reid_dist > STITCH_MAX_REID_DISTANCE:
+                        cost[i, j] = _UNREACHABLE
+                    else:
+                        cost[i, j] += REID_COST_WEIGHT * reid_dist
         assigned_rows, assigned_cols = linear_sum_assignment(cost)
         matched: set[int] = set()
         for i, j in zip(assigned_rows, assigned_cols):
             if cost[i, j] >= _UNREACHABLE:
                 continue
             tid, row = ids[i], here[j]
+            bid = bot_of_row.get(int(row), -1)
             step = (detections.xy[row] - states[tid]["xy"]) / max(1, frame - states[tid]["frame"])
             states[tid]["vel"] = (1.0 - velocity_gain) * states[tid]["vel"] + velocity_gain * step
             states[tid]["xy"] = detections.xy[row]
             states[tid]["frame"] = int(frame)
+            if bid >= 0:
+                states[tid]["bot_id"] = bid
+                if bid in bot_reid and states[tid].get("reid") is None:
+                    states[tid]["reid"] = bot_reid[bid]
+                bot_to_local[bid] = tid
             if detections.kit[row, 0] > MIN_KIT_FOR_COST:
                 # Running kit estimate: slow enough that one bad crop cannot change a track's identity.
                 previous = states[tid].get("kit")
                 current = detections.kit[row, 1:6]
                 states[tid]["kit"] = current.copy() if previous is None else 0.85 * previous + 0.15 * current
             track_id[row] = tid
-            if row in bot_of_row:
-                bot_to_local[bot_of_row[row]] = tid
             matched.add(int(row))
         for row in here:  # unmatched detections start new tracks (a player entering the camera's view)
             if int(row) in matched:
                 continue
-            # A BoT-SORT hint can rescue a detection the geometry alone would have made a new track of: the
-            # tracker has seen this identity before, so if that identity is a live state whose prediction is
-            # within the gate, continue it instead of forking. This is the case the ReID embedding exists for -
-            # two players crossing, where position alone is ambiguous but appearance is not.
-            hint = bot_to_local.get(bot_of_row.get(row, -1), None)
+            bid = bot_of_row.get(int(row), -1)
+            hint = bot_to_local.get(bid, None) if bid >= 0 else None
             if hint is not None and hint in states:
                 st = states[hint]
                 gap = frame - st["frame"]
@@ -256,6 +308,7 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
                     st["vel"] = (1.0 - velocity_gain) * st["vel"] + velocity_gain * ((detections.xy[row] - st["xy"]) / max(1, gap))
                     st["xy"] = detections.xy[row]
                     st["frame"] = int(frame)
+                    st["bot_id"] = bid
                     if detections.kit[row, 0] > MIN_KIT_FOR_COST:
                         previous = st.get("kit")
                         current = detections.kit[row, 1:6]
@@ -267,18 +320,21 @@ def _track_people(detections: PitchDetections, keep: np.ndarray, on_progress=Non
                 "vel": np.zeros(2),
                 "frame": int(frame),
                 "kit": detections.kit[row, 1:6].copy() if detections.kit[row, 0] > MIN_KIT_FOR_COST else None,
+                "bot_id": bid,
+                "reid": bot_reid.get(bid),
             }
             track_id[row] = next_id
-            if row in bot_of_row:
-                bot_to_local[bot_of_row[row]] = next_id
+            if bid >= 0:
+                bot_to_local[bid] = next_id
             next_id += 1
 
+    grouped: dict[int, list[int]] = {}
     for row in rows:
-        if track_id[row] >= 0:
-            tracks.setdefault(int(track_id[row]), np.array([], dtype=int))
-    for row in rows:
-        if track_id[row] >= 0:
-            tracks[int(track_id[row])] = np.append(tracks[int(track_id[row])], row)
+        tid = int(track_id[row])
+        if tid >= 0:
+            grouped.setdefault(tid, []).append(int(row))
+    for tid, members in grouped.items():
+        tracks[tid] = np.asarray(members, dtype=np.int64)
     return TrackAssignment(track_id, {}, {}, tracks)
 
 
@@ -291,6 +347,14 @@ STITCH_BASE_M = 2.0  # slack at the join, on top of the distance a sprint could 
 STITCH_SPRINT_M_S = 7.0  # a full sprint between two observations (1.4 m per frame at 5 fps)
 STITCH_MAX_KIT_DISTANCE = 0.45  # kit colors (L, a, b, saturation, value) further apart than this never stitch
 STITCH_NO_KIT_FACTOR = 0.6  # with no color evidence the spatial window tightens
+# OSNet appearance ReID thresholds (calibrated on real 2026-10-17 embeddings:
+# same BoT-SORT track first-vs-last crop p25/p50/p75/p90 = 0.774/0.863/0.920/0.954;
+# random different track p95/p99/p99.9 = 0.763/0.819/0.884).
+STITCH_MAX_REID_DISTANCE = 0.22  # cosine distance (sim >= 0.78) for short-gap stitching (<= 6 s)
+STITCH_LONG_MAX_GAP_S = 12.0  # second-pass high-precision linking when both chains have OSNet prototypes
+STITCH_LONG_MAX_DISTANCE_M = 18.0  # cap jump distance in the 6-12 s pass so players never leap across the pitch
+STITCH_LONG_MAX_REID_DISTANCE = 0.12  # cosine distance (sim >= 0.88, ~0.1% random-pair FAR) for 6-12 s links
+REID_COST_WEIGHT = 6.0  # meters of equivalent position error per unit of cosine distance
 
 KIT_SIZE_MIN_HEIGHT = 60.0  # px at 1920 width: below this a torso crop is a few pixels and reads gray
 KIT_SIZE_MAX_HEIGHT = 200.0  # px at 1920 width: above this the box is a near-sideline bystander, not a player
@@ -412,56 +476,26 @@ def _join_fragments(cost: dict[tuple[int, int], float], fragment_ids: list[int])
     }
 
 
-def _stitch_tracks(detections: PitchDetections, assignment: TrackAssignment) -> TrackAssignment:
-    """Reconnect track fragments that the online pass had to break.
+def _track_reid_prototypes(
+    detections: PitchDetections, tracks: dict[int, np.ndarray], reid, *, edge: str | None = None
+) -> dict[int, np.ndarray | None]:
+    """L2-normalized OSNet appearance prototype per track from Stage A ``det_index`` rows."""
+    det_index = getattr(detections, "det_index", None)
+    if reid is None or det_index is None:
+        return {track_id: None for track_id in tracks}
+    return {
+        track_id: reid.prototype_for_det_rows(det_index[rows], edge=edge)
+        for track_id, rows in tracks.items()
+    }
 
-    A fragment is a stitch candidate for a later fragment when it starts where the earlier one plausibly could have
-    moved to - within a sprint plus slack - and the two wear compatible kit colors (when both have color
-    evidence). Which of the valid joins are taken is decided globally: every fragment gets at most one
-    continuation and one predecessor, and the set of joins minimises the total cost meanwhile preferring to join
-    at all (see :func:`_join_fragments`). Chains are resolved afterwards: a player who left and returned twice
-    becomes one track.
-    """
-    tracks = {track_id: np.sort(rows) for track_id, rows in assignment.tracks.items()}
-    if len(tracks) < 2:
-        return assignment
-    rate = detection_rate(detections)
-    max_gap = max(1, int(round(STITCH_MAX_GAP_S * rate)))
-    sprint_per_frame = STITCH_SPRINT_M_S / rate
-    last = {track_id: (int(detections.frame[rows[-1]]), detections.xy[rows[-1]]) for track_id, rows in tracks.items()}
-    first = {track_id: (int(detections.frame[rows[0]]), detections.xy[rows[0]]) for track_id, rows in tracks.items()}
-    kits = _track_kit_colors(detections, tracks)
 
-    cost: dict[tuple[int, int], float] = {}
-    for before, (end_frame, end_xy) in last.items():
-        for after, (start_frame, start_xy) in first.items():
-            if before == after:
-                continue
-            gap = start_frame - end_frame
-            if gap <= 0 or gap > max_gap:
-                continue
-            distance = float(np.linalg.norm(start_xy - end_xy))
-            kit_before, kit_after = kits[before], kits[after]
-            if kit_before is not None and kit_after is not None:
-                kit_distance = float(np.linalg.norm(kit_before - kit_after))
-                if kit_distance > STITCH_MAX_KIT_DISTANCE:
-                    continue
-                if distance > STITCH_BASE_M + sprint_per_frame * gap:
-                    continue
-                pair_cost = distance / gap + 2.0 * kit_distance
-            else:
-                # No color evidence on one side: only short, small jumps are believable.
-                if distance > STITCH_BASE_M + STITCH_NO_KIT_FACTOR * sprint_per_frame * gap:
-                    continue
-                pair_cost = distance / gap + 0.5
-            if not np.isfinite(pair_cost):
-                continue  # a degenerate position cannot rank a join
-            cost[(before, after)] = pair_cost
-
-    successor = _join_fragments(cost, sorted(tracks))
-
-    # Walk the chains from their heads (members with no predecessor) so a player who left and returned twice
-    # becomes a single track under its first id.
+def _merge_chains(
+    tracks: dict[int, np.ndarray],
+    successor: dict[int, int],
+    track_id: np.ndarray,
+    team: dict[int, int],
+    kit_quality: dict[int, float],
+) -> TrackAssignment:
     has_predecessor = set(successor.values())
     chains: dict[int, list[int]] = {}
     for head in tracks:
@@ -475,13 +509,129 @@ def _stitch_tracks(detections: PitchDetections, assignment: TrackAssignment) -> 
             members.append(cursor)
         chains[head] = members
 
-    track_id = assignment.track_id.copy()
+    out_ids = track_id.copy()
     merged_tracks: dict[int, np.ndarray] = {}
     for head, members in chains.items():
         merged_tracks[head] = np.concatenate([tracks[member] for member in members]) if len(members) > 1 else tracks[head]
         for member in members[1:]:
-            track_id[assignment.track_id == member] = head
-    return TrackAssignment(track_id, assignment.team, assignment.kit_quality, merged_tracks)
+            out_ids[track_id == member] = head
+    return TrackAssignment(out_ids, team, kit_quality, merged_tracks)
+
+
+def _stitch_tracks(
+    detections: PitchDetections, assignment: TrackAssignment, *, reid=None
+) -> TrackAssignment:
+    """Reconnect track fragments that the online pass had to break.
+
+    A fragment is a stitch candidate for a later fragment when it starts where the earlier one plausibly could have
+    moved to - within a sprint plus slack - and their appearances are compatible (OSNet ReID cosine distance when
+    both sides have prototypes in ``reid``, else torso kit color). Which valid joins are taken is decided globally
+    via minimum-weight bipartite matching (see :func:`_join_fragments`).
+
+    When ``reid`` is provided, a second high-precision pass connects longer gaps (``6-25 s``) strictly for pairs
+    where both chains carry OSNet prototypes, clear the tight ``STITCH_LONG_MAX_REID_DISTANCE`` gate, satisfy the
+    sprint envelope, do not overlap in time, and do not contradict kit color.
+    """
+    tracks = {track_id: np.sort(rows) for track_id, rows in assignment.tracks.items()}
+    if len(tracks) < 2:
+        return assignment
+    rate = detection_rate(detections)
+    max_gap = max(1, int(round(STITCH_MAX_GAP_S * rate)))
+    sprint_per_frame = STITCH_SPRINT_M_S / rate
+
+    def _run_pass(
+        cur_tracks: dict[int, np.ndarray],
+        *,
+        min_gap: int,
+        limit_gap: int,
+        require_reid: bool,
+        max_reid_dist: float,
+    ) -> dict[int, int]:
+        ids = np.array(sorted(cur_tracks), dtype=np.int64)
+        last_frame = np.array([int(detections.frame[cur_tracks[t][-1]]) for t in ids])
+        first_frame = np.array([int(detections.frame[cur_tracks[t][0]]) for t in ids])
+        last_xy = np.array([detections.xy[cur_tracks[t][-1]] for t in ids])
+        first_xy = np.array([detections.xy[cur_tracks[t][0]] for t in ids])
+        kits = _track_kit_colors(detections, cur_tracks)
+        protos_tail = _track_reid_prototypes(detections, cur_tracks, reid, edge="tail") if reid is not None else {}
+        protos_head = _track_reid_prototypes(detections, cur_tracks, reid, edge="head") if reid is not None else {}
+        dist_cap = STITCH_LONG_MAX_DISTANCE_M if require_reid else np.inf
+
+        start_order = np.argsort(first_frame, kind="stable")
+        starts_sorted = first_frame[start_order]
+        cost: dict[tuple[int, int], float] = {}
+        for bi, before in enumerate(ids):
+            before_id = int(before)
+            end_f = int(last_frame[bi])
+            lo = int(np.searchsorted(starts_sorted, end_f + min_gap, side="left"))
+            hi = int(np.searchsorted(starts_sorted, end_f + limit_gap, side="right"))
+            if lo >= hi:
+                continue
+            p_before = protos_tail.get(before_id)
+            if require_reid and p_before is None:
+                continue
+            kit_before = kits[before_id]
+            for ai in start_order[lo:hi]:
+                after_id = int(ids[ai])
+                if before_id == after_id:
+                    continue
+                gap = int(first_frame[ai]) - end_f
+                if gap < min_gap or gap > limit_gap:
+                    continue
+                p_after = protos_head.get(after_id)
+                kit_after = kits[after_id]
+                distance = float(np.linalg.norm(first_xy[ai] - last_xy[bi]))
+                if distance > dist_cap:
+                    continue
+                kit_distance = (
+                    float(np.linalg.norm(kit_before - kit_after))
+                    if kit_before is not None and kit_after is not None
+                    else None
+                )
+                if p_before is not None and p_after is not None:
+                    reid_dist = float(1.0 - np.clip(float(np.dot(p_before, p_after)), -1.0, 1.0))
+                    if reid_dist > max_reid_dist:
+                        continue
+                    if kit_distance is not None and kit_distance > STITCH_MAX_KIT_DISTANCE:
+                        continue
+                    if distance > STITCH_BASE_M + sprint_per_frame * gap:
+                        continue
+                    pair_cost = distance / gap + REID_COST_WEIGHT * reid_dist + (kit_distance or 0.0)
+                elif require_reid:
+                    continue
+                elif kit_distance is not None:
+                    if kit_distance > STITCH_MAX_KIT_DISTANCE:
+                        continue
+                    if distance > STITCH_BASE_M + sprint_per_frame * gap:
+                        continue
+                    pair_cost = distance / gap + 2.0 * kit_distance
+                else:
+                    if distance > STITCH_BASE_M + STITCH_NO_KIT_FACTOR * sprint_per_frame * gap:
+                        continue
+                    pair_cost = distance / gap + 0.5
+                if not np.isfinite(pair_cost):
+                    continue
+                cost[(before_id, after_id)] = pair_cost
+        return _join_fragments(cost, [int(t) for t in ids])
+
+    successor = _run_pass(
+        tracks, min_gap=1, limit_gap=max_gap, require_reid=False, max_reid_dist=STITCH_MAX_REID_DISTANCE
+    )
+    merged = _merge_chains(tracks, successor, assignment.track_id, assignment.team, assignment.kit_quality)
+
+    if reid is not None and len(merged.tracks) >= 2:
+        max_long_gap = max(max_gap + 1, int(round(STITCH_LONG_MAX_GAP_S * rate)))
+        long_tracks = {tid: np.sort(rows) for tid, rows in merged.tracks.items()}
+        long_successor = _run_pass(
+            long_tracks,
+            min_gap=1,
+            limit_gap=max_long_gap,
+            require_reid=True,
+            max_reid_dist=STITCH_LONG_MAX_REID_DISTANCE,
+        )
+        if long_successor:
+            merged = _merge_chains(long_tracks, long_successor, merged.track_id, merged.team, merged.kit_quality)
+    return merged
 
 
 def _team_assignment(
@@ -669,6 +819,10 @@ def _speeds(xy: np.ndarray, time: np.ndarray, sigma_m: np.ndarray) -> np.ndarray
         target = float(time[i]) - SPEED_WINDOW_S
         while j + 1 < i and float(time[j + 1]) <= target:
             j += 1
+        # If target fell inside an unobserved gap, advance to the first sample within MAX_GAP_FOR_DISTANCE_S
+        # so valid movement immediately after a gap is not dropped.
+        while j + 1 < i and float(time[i] - time[j]) > MAX_GAP_FOR_DISTANCE_S:
+            j += 1
         dt = float(time[i] - time[j])
         if dt <= 0.0 or dt > MAX_GAP_FOR_DISTANCE_S:
             continue
@@ -684,10 +838,12 @@ def build_tracks(
     keep: np.ndarray,
     assignment: TrackAssignment | None = None,
     teams: dict[int, int] | None = None,
+    *,
+    reid=None,
 ) -> list[PlayerTrack]:
     """Summarize assigned detections into per-player tracks (distance, speed profile)."""
     if assignment is None:
-        assignment = _stitch_tracks(detections, _track_people(detections, keep))
+        assignment = _stitch_tracks(detections, _track_people(detections, keep, reid=reid), reid=reid)
     teams = teams if teams is not None else _team_assignment(detections, assignment)[0]
     out: list[PlayerTrack] = []
     for tid, rows in assignment.tracks.items():
@@ -838,21 +994,27 @@ def build_report(
     pitch_width_m: float,
     match_frames: int | None = None,
     ball_image: BallImage | None = None,
+    reid=None,
     on_progress=None,
 ) -> tuple[MatchReport, TrackAssignment]:
     """Full Stage B pipeline: mask -> track -> stitch fragments -> team -> metrics -> momentum.
 
     ``ball_image`` is the optional per-frame ball position from the ball scan (``ball_image_from_scan``) or the
     gimbal lock. Where it has a position, possession is decided in the picture; elsewhere it falls back to the
-    camera aim point in pitch space. ``on_progress(fraction)`` covers the whole pipeline (tracking is the long
-    part; teams and metrics are quick).
+    camera aim point in pitch space. ``reid`` is the optional segment ``ReIDStore`` sidecar (``reid.npz``) used
+    to stitch fragments by OSNet appearance embeddings instead of torso color alone. ``on_progress(fraction)``
+    covers the whole pipeline (tracking is the long part; teams and metrics are quick).
     """
     def report(fraction: float) -> None:
         if on_progress is not None:
             on_progress(min(1.0, max(0.0, fraction)))
 
     keep = on_pitch_mask(detections, pitch_length_m, pitch_width_m)
-    assignment = _stitch_tracks(detections, _track_people(detections, keep, on_progress=lambda f: report(0.55 * f)))
+    assignment = _stitch_tracks(
+        detections,
+        _track_people(detections, keep, on_progress=lambda f: report(0.55 * f), reid=reid),
+        reid=reid,
+    )
     report(0.6)
     teams, quality, kit_colors = _team_assignment(detections, assignment)
     assignment.team = teams

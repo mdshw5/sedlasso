@@ -14,6 +14,7 @@ from soccer_analytics.analysis import stage_b
 from soccer_analytics.analysis.ball_lock import ball_image_from_scan
 from soccer_analytics.analysis.library import MatchLibrary
 from soccer_analytics.analysis.projection import project_ball_track, project_segment, segment_poses
+from soccer_analytics.analysis.reid import load_reid_sidecar
 from soccer_analytics.analysis.stage_a import load_segment
 from soccer_analytics.dashboard.replay import build_replay, roles_and_attack, track_boxes
 
@@ -69,6 +70,7 @@ def build_match_artifacts(
     )
     ball_records = _ball_records(directory)
     ball_image = ball_image_from_scan(ball_records, len(segment.time)) if ball_records else None
+    reid_store = load_reid_sidecar(directory, expected_detections=len(segment.det_frame))
     progress("report", 0.40, "Tracking players, teams and momentum...")
     report, assignment = stage_b.build_report(
         detections,
@@ -76,6 +78,7 @@ def build_match_artifacts(
         pitch_width_m=record.pitch_width_m,
         match_frames=len(segment.time),
         ball_image=ball_image,
+        reid=reid_store,
         on_progress=lambda fraction: progress(
             "report", 0.40 + 0.45 * fraction, "Tracking players, teams and momentum..."
         ),

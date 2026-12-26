@@ -156,6 +156,7 @@ def _tracking_metrics(match_dir: Path, format_name: str | None) -> dict:
         "top_n": n_expected,
         "top_n_share_pct": 100.0 * top_n_time / max(total_time, 1e-6),
         "has_ball": bool(replay.get("ball")),
+        "has_reid": any((p / "reid.npz").exists() for p in (match_dir / "segments").glob("*") if p.is_dir()),
     }
 
 
@@ -227,7 +228,8 @@ def main() -> int:
             print(
                 f"  track: {trk['tracks']} tracks | dur med={trk['med_s']:.1f}s p90={trk['p90_s']:.1f}s "
                 f"max={trk['max_s']:.0f}s | unassigned={trk['unassigned_pct']:.1f}% | "
-                f"top-{trk['top_n']} share={trk['top_n_share_pct']:.1f}% | ball={'yes' if trk['has_ball'] else 'no'}"
+                f"top-{trk['top_n']} share={trk['top_n_share_pct']:.1f}% | "
+                f"ball={'yes' if trk['has_ball'] else 'no'} | reid={'yes' if trk['has_reid'] else 'no'}"
             )
         else:
             print("  track: none")
