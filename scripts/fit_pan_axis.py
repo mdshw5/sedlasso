@@ -162,6 +162,12 @@ def main() -> int:
     line_landmarks: list[Landmark] = []
     if args.detect_lines:
         print("scanning for line observations (one decode pass)...", flush=True)
+        # If the archive moved since Stage A ran, fall back to the game.json beside the match directory.
+        stored_video = str(segment.meta.get("video") or "")
+        if not stored_video or not Path(stored_video).exists():
+            candidate = match_dir / "game.json"
+            if candidate.exists():
+                segment.meta["video"] = str(candidate)
         _write_status(status_path, state="running", stage="lines", progress=0.08, message="Scanning video for white lines...")
         observations = detect_line_observations(
             segment,

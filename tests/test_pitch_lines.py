@@ -59,3 +59,21 @@ def test_7v7_omits_goal_area_segments() -> None:
     assert pytest.approx(SEVEN_A_SIDE.penalty_area_depth_m) in xs
     assert pytest.approx(15.0 - SEVEN_A_SIDE.penalty_area_half_width_m) in ys
     assert pytest.approx(15.0 + SEVEN_A_SIDE.penalty_area_half_width_m) in ys
+
+
+def test_scan_for_line_reports_perpendicular_normal_not_tangent() -> None:
+    import numpy as np
+
+    from soccer_analytics.geometry.pitch_lines import _scan_for_line
+
+    # Horizontal white line shifted down by 2 px from predicted y = 100 on a 640x360 image (within MAX_PERP_ERROR)
+    img = np.full((360, 640, 3), 60, dtype=np.uint8)
+    img[101:104, 100:540] = 220
+    pa = np.array([120.0 / 640.0, 100.0 / 640.0])
+    pb = np.array([520.0 / 640.0, 100.0 / 640.0])
+    obs = _scan_for_line(img, frame=0, a=(0.0, 0.0), b=(10.0, 0.0), pa=pa, pb=pb, seg_index=0)
+    assert obs is not None
+    # Horizontal line tangent is (1, 0), so the constraint normal MUST be (0, ±1), not (±1, 0)
+    assert abs(obs.direction[0]) < 1e-6
+    assert abs(abs(obs.direction[1]) - 1.0) < 1e-6
+    assert obs.v * 640.0 == pytest.approx(102.0, abs=1.5)

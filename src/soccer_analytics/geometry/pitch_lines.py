@@ -283,7 +283,7 @@ def _scan_for_line(
         v=float(mid[1] / w),
         pitch_x=float(pitch_mid[0]),
         pitch_y=float(pitch_mid[1]),
-        direction=(float(-normal[1]), float(normal[0])),
+        direction=(float(normal[0]), float(normal[1])),
         label=f"line[{seg_index}]",
         contrast=contrast_sum / max(len(offsets), 1),
     )
