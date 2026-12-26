@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from soccer_analytics.geometry.pitch_calibration import PitchCalibration, pitch_to_pixels
+from soccer_analytics.geometry.pitch_markings import markings_for
 
 # Sampling: one frame every LINE_STRIDE frames, skipping spans where the camera pans faster than this many
 # degrees per frame (motion blur + least-trustworthy prediction). At the analysis rate this is a sample every
@@ -72,28 +73,37 @@ class LineObservation:
     contrast: float
 
 
-def pitch_marking_lines(length_m: float, width_m: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+def pitch_marking_lines(
+    length_m: float, width_m: float, *, format_name: str | None = None
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
     """The straight markings as pitch-space segments: touchlines, halfway line, goal lines, penalty and goal boxes.
 
+    Uses the format's marking spec (see ``geometry.pitch_markings``) and centers the boxes on ``width_m / 2`` so
+    9v9/7v7/5v5 and non-64 m pitches search along their actual lines rather than hardcoded 11-a-side dimensions.
     The center circle and the arcs are left out - they curve, and the detector's straight-line scan does not
     apply. The straight markings are also the ones a partial view most often shows as long, unambiguous strokes.
     """
-    L, W = length_m, width_m
-    box_d, box_w = 16.5, 20.16
-    goal_d, goal_w = 5.5, 9.16
+    L, W = float(length_m), float(width_m)
+    half_width = W / 2.0
+    markings = markings_for(format_name)
+    box_d = markings.penalty_area_depth_m
+    box_hw = markings.penalty_area_half_width_m
     segments = [
         ((0.0, 0.0), (L, 0.0)),  # near touchline
         ((0.0, W), (L, W)),  # far touchline
-        ((L / 2, 0.0), (L / 2, W)),  # halfway line
+        ((L / 2.0, 0.0), (L / 2.0, W)),  # halfway line
     ]
     for x0, s in ((0.0, 1.0), (L, -1.0)):
         segments.append(((x0, 0.0), (x0, W)))  # goal line
-        segments.append(((x0, 32.0 - box_w), (x0 + s * box_d, 32.0 - box_w)))  # penalty box
-        segments.append(((x0 + s * box_d, 32.0 - box_w), (x0 + s * box_d, 32.0 + box_w)))
-        segments.append(((x0, 32.0 + box_w), (x0 + s * box_d, 32.0 + box_w)))
-        segments.append(((x0, 32.0 - goal_w), (x0 + s * goal_d, 32.0 - goal_w)))  # goal box
-        segments.append(((x0 + s * goal_d, 32.0 - goal_w), (x0 + s * goal_d, 32.0 + goal_w)))
-        segments.append(((x0, 32.0 + goal_w), (x0 + s * goal_d, 32.0 + goal_w)))
+        segments.append(((x0, half_width - box_hw), (x0 + s * box_d, half_width - box_hw)))  # penalty box
+        segments.append(((x0 + s * box_d, half_width - box_hw), (x0 + s * box_d, half_width + box_hw)))
+        segments.append(((x0, half_width + box_hw), (x0 + s * box_d, half_width + box_hw)))
+        if markings.has_goal_area:
+            goal_d = markings.goal_area_depth_m
+            goal_hw = markings.goal_area_half_width_m
+            segments.append(((x0, half_width - goal_hw), (x0 + s * goal_d, half_width - goal_hw)))  # goal box
+            segments.append(((x0 + s * goal_d, half_width - goal_hw), (x0 + s * goal_d, half_width + goal_hw)))
+            segments.append(((x0, half_width + goal_hw), (x0 + s * goal_d, half_width + goal_hw)))
     return segments
 
 
@@ -155,6 +165,7 @@ def detect_line_observations(
     *,
     length_m: float,
     width_m: float,
+    format_name: str | None = None,
     stride: int = LINE_STRIDE,
     max_pan_deg_per_frame: float = MAX_PAN_DEG_PER_FRAME,
     start_frame: int = 0,
@@ -177,7 +188,7 @@ def detect_line_observations(
     start = max(0, min(len(q), start_frame))
     sampled = [f for f in range(start, stop, stride) if pan[f] <= max_pan_deg_per_frame]
     images = _grab_sampled_frames(segment, sampled)
-    segments = pitch_marking_lines(length_m, width_m)
+    segments = pitch_marking_lines(length_m, width_m, format_name=format_name)
 
     focal_arr = np.asarray(focal, dtype=np.float64)
     observations: list[LineObservation] = []

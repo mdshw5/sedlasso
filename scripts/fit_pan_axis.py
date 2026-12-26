@@ -143,6 +143,7 @@ def main() -> int:
             *segment_poses(segment),
             length_m=record.pitch_length_m,
             width_m=record.pitch_width_m,
+            format_name=record.format,
             stride=args.line_stride,
             start_frame=args.line_start,
             end_frame=args.line_end,

@@ -1489,6 +1489,8 @@ class MatchStreamServer(ThreadingHTTPServer):
         self.games_root = Path(games_root) if games_root is not None else None
         self.stream_slots = threading.BoundedSemaphore(max_streams)
         self._sessions: dict[str, AnnotatedMatch] = {}
+        self._session_fingerprints: dict[str, tuple[int, ...]] = {}
+        self._session_seg_dirs: dict[str, Path] = {}
         self._sessions_lock = threading.Lock()
         self._controls: dict[str, StreamControl] = {}
         self._controls_lock = threading.Lock()
@@ -1523,18 +1525,74 @@ class MatchStreamServer(ThreadingHTTPServer):
             raise StreamError(f"no game {game_id} beside any footage root")
         return directory
 
-    def session(self, match_id: str) -> AnnotatedMatch:
-        """The cached overlay for a match, loading it on first demand (a few seconds of segment and chain work).
+    @staticmethod
+    def _mtime_ns(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
 
-        The shirt numbers are re-read even for a cached session: the dashboard edits the roster beside the match,
-        and a chip still showing a number the user just removed would read as the stream ignoring them.
+    def _session_fingerprint(self, match_id: str) -> tuple[int, ...] | None:
+        """File mtimes for the artifacts an ``AnnotatedMatch`` bakes in at load time.
+
+        Uses only ``stat()`` calls (never re-parses the multi-megabyte ``replay.json`` on the request path).
+        Returns ``None`` when the match directory has no calibration or replay on disk (for example a synthetic
+        session injected directly into ``_sessions`` in tests), so callers keep the cached instance untouched.
         """
+        library = MatchLibrary(self.root)
+        match_dir = library.path(match_id)
+        cal_path = match_dir / "calibration.json"
+        replay_path = match_dir / "replay.json"
+        if not cal_path.exists() or not replay_path.exists():
+            return None
+        boxes_path = match_dir / "boxes.npz"
+        with self._sessions_lock:
+            seg_dir = self._session_seg_dirs.get(match_id)
+        pan_mtime = self._mtime_ns(seg_dir / "pan_model.json") if seg_dir is not None else 0
+        ball_mtime = self._mtime_ns(seg_dir / BALL_TRACK_FILE) if seg_dir is not None else 0
+        return (
+            self._mtime_ns(cal_path),
+            self._mtime_ns(replay_path),
+            self._mtime_ns(boxes_path),
+            pan_mtime,
+            ball_mtime,
+        )
+
+    def session(self, match_id: str) -> AnnotatedMatch:
+        """The cached overlay for a match, reloaded automatically when its calibration or replay changes.
+
+        Shirt numbers and attack directions are always refreshed cheaply; when ``calibration.json``,
+        ``replay.json``, ``boxes.npz``, ``pan_model.json``, or ``ball_track.json`` has changed on disk since the
+        session was loaded, the whole ``AnnotatedMatch`` is rebuilt so the stream never serves stale homographies.
+        """
+        fingerprint = self._session_fingerprint(match_id)
         with self._sessions_lock:
             session = self._sessions.get(match_id)
+            cached_fp = self._session_fingerprints.get(match_id)
+            if session is not None and fingerprint is not None and cached_fp is not None and fingerprint != cached_fp:
+                session = None
+                self._sessions.pop(match_id, None)
+                self._session_fingerprints.pop(match_id, None)
+                self._session_seg_dirs.pop(match_id, None)
         if session is None:
             session = AnnotatedMatch.load(match_id, root=self.root)
+            seg_dir: Path | None = None
+            try:
+                library = MatchLibrary(self.root)
+                record = library.load(match_id)
+                replay = library.load_replay(match_id)
+                if replay is not None:
+                    seg_dir = _segment_for(record, replay)
+            except (OSError, ValueError, TypeError, StreamError):
+                seg_dir = None
             with self._sessions_lock:
-                session = self._sessions.setdefault(match_id, session)
+                self._sessions[match_id] = session
+                if seg_dir is not None:
+                    self._session_seg_dirs[match_id] = seg_dir
+            fingerprint = self._session_fingerprint(match_id)
+            if fingerprint is not None:
+                with self._sessions_lock:
+                    self._session_fingerprints[match_id] = fingerprint
         library = MatchLibrary(self.root)
         # The record carries which team rosters the match links. A match directory without one (or with one too
         # old to parse) must still stream: it simply draws numbers without roster names.

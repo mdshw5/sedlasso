@@ -20,6 +20,7 @@ from soccer_analytics.geometry.gimbal_motion import (
     _clips_for_segment,
     _game_manifest_for,
     align_log,
+    build_zoom_track,
     find_logs_for_clips,
     fit_pan_model,
     load_pan_model,
@@ -443,3 +444,63 @@ def test_game_manifest_is_found_by_path_and_by_basename() -> None:
         assert _game_manifest_for("/moved/elsewhere/definitely_not_a_game.mp4") is None
     finally:
         _GAME_MANIFEST_CACHE.clear()
+
+
+def test_parse_captures_zoom_factor_and_soccerbase_header() -> None:
+    text = (
+        "2026-11-07 09:03:23.967\n"
+        "SDKV3.3.2-1016-type11\n"
+        "Soccerbase yawLim120 speedTH50 areaTH0 pitchInit12 Zoom1.4\n"
+        "SDKStart\n"
+        "\n2026-11-07 09:03:24.000\n"
+        "Frame1 FIN:x1583 y720 V54 YawErr303 out147 Ctrl:X147 Y0 +Zoom:1.0 zoomSz13 In:0 Lock:1/0\n"
+        "\n2026-11-07 09:03:25.000\n"
+        "Frame2 FIN:x1280 y720 V0 YawErr0 out0 Ctrl:X0 Y0 zoomSz14 In:0 Lock:1/1\n"
+    )
+    log = parse_gimbal_log(text)
+    assert log.config.startswith("yawLim120")
+    assert log.initial_zoom == pytest.approx(1.4)
+    assert log.frames[0].zoom_factor == pytest.approx(1.0)
+    assert log.frames[0].fin_zoom_sz == 13
+    assert log.frames[0].lock == (1, 0)
+    assert log.frames[1].zoom_factor is None
+    assert log.frames[1].fin_zoom_sz == 14
+    assert log.frames[1].lock == (1, 1)
+
+
+def test_build_zoom_track_ramps_linearly_and_holds() -> None:
+    text = (
+        "2026-10-03 16:28:37.000\n"
+        "SDKV3.3.1-1230-type11\n"
+        "Soccer yawLim120 speedTH50 areaTH0 pitchInit12 Zoom1.0\n"
+        "SDKStart\n"
+        "\n2026-10-03 16:28:39.000\n"
+        "Frame1 FIN:x0 y0 V0 YawErr0 out0 Ctrl:X0 Y0 +Zoom:1.4 zoomSz10 In:0 Lock:0/0\n"
+        "\n2026-10-03 16:28:40.000\n"
+        "Frame2 FIN:x0 y0 V0 YawErr0 out0 Ctrl:X0 Y0 +Zoom:1.4 zoomSz10 In:0 Lock:0/0\n"
+    )
+    log = parse_gimbal_log(text)
+    track = build_zoom_track([(log, 0.0)], start_s=0.0, fps=1.0, frame_count=6)
+    assert track is not None
+    # t=0,1,2 -> 1.0; t=2..3 ramp 1.0->1.4 (t=2.5 would be 1.2); t=3,4,5 -> 1.4
+    assert np.allclose(track, [1.0, 1.0, 1.0, 1.4, 1.4, 1.4])
+    # Fine grid checks linear midpoint
+    fine = build_zoom_track([(log, 0.0)], start_s=2.0, fps=2.0, frame_count=3)
+    assert fine is not None
+    assert np.allclose(fine, [1.0, 1.2, 1.4])
+    # Logs without +Zoom: return None so callers fall back cleanly
+    plain = parse_gimbal_log(HEADER + _frame(1, yaw=0.0))
+    assert build_zoom_track([(plain, 0.0)], start_s=0.0, fps=1.0, frame_count=5) is None
+
+
+def test_log_focal_track_uses_zoom_factor_and_falls_back_cleanly() -> None:
+    from soccer_analytics.analysis.projection import _log_focal_track
+
+    flow = np.array([0.82, 0.80, 0.75, 0.70])
+    zoom = np.array([1.0, 1.2, 1.4, 1.4])
+    result = _log_focal_track(flow, zoom, 0.82)
+    assert np.allclose(result, [0.82, 0.82 * 1.2, 0.82 * 1.4, 0.82 * 1.4])
+    # Fallback when missing, wrong length, or invalid
+    assert _log_focal_track(flow, None, 0.82) is flow
+    assert _log_focal_track(flow, np.array([1.0, 1.4]), 0.82) is flow
+    assert _log_focal_track(flow, np.array([0.0, 1.0, 1.4, 1.4]), 0.82) is flow

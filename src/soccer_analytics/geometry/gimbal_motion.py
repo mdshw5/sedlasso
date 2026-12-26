@@ -136,6 +136,60 @@ class PanModel:
         )
 
 
+def build_zoom_track(
+    logs: list[tuple[GimbalLog, float]],
+    *,
+    start_s: float,
+    fps: float,
+    frame_count: int,
+    burst_gap_s: float = 2.0,
+) -> np.ndarray | None:
+    """Reconstruct the camera's drift-free digital zoom multiplier from ``+Zoom:`` transition bursts.
+
+    The Chameleon/Falcon logs ``+Zoom:<target>`` only while ramping between zoom stops (typically ~0.9 s linear
+    ramps between ``1.0`` and ``1.4``). Grouping consecutive identical-target entries into bursts and ramping
+    linearly across each burst produces an exact, drift-free relative focal track — unlike the optical-flow focal
+    chain, which accumulated a 23% drift over a single match on the reference footage.
+
+    Returns ``None`` when no log carries ``+Zoom:`` transitions, so callers fall back to the visual focal track.
+    """
+    init_zoom: float | None = None
+    events: list[tuple[float, float]] = []
+    for log, clip_start in logs:
+        if init_zoom is None and log.initial_zoom is not None:
+            init_zoom = float(log.initial_zoom)
+        for record in log.frames:
+            if record.time_s is None or record.zoom_factor is None:
+                continue
+            events.append((clip_start + record.time_s, float(record.zoom_factor)))
+    if not events:
+        return None
+    events.sort(key=lambda item: item[0])
+    bursts: list[tuple[float, float, float]] = []  # (t0, t1, target)
+    for t, target in events:
+        if not bursts or t - bursts[-1][1] > burst_gap_s or abs(target - bursts[-1][2]) > 1e-6:
+            bursts.append((t, t, target))
+        else:
+            bursts[-1] = (bursts[-1][0], t, target)
+    if init_zoom is None:
+        first_target = bursts[0][2]
+        unique = sorted({target for _, _, target in bursts})
+        if len(unique) == 2:
+            init_zoom = unique[0] if abs(first_target - unique[1]) < 1e-6 else unique[1]
+        else:
+            init_zoom = first_target
+    at = start_s + np.arange(frame_count, dtype=np.float64) / fps
+    track = np.full(frame_count, float(init_zoom), dtype=np.float64)
+    prev = float(init_zoom)
+    for t0, t1, target in bursts:
+        if t1 > t0:
+            ramp = (at >= t0) & (at <= t1)
+            track[ramp] = prev + (target - prev) * ((at[ramp] - t0) / (t1 - t0))
+        track[at > t1] = target
+        prev = target
+    return track
+
+
 def align_log(
     logs: list[tuple[GimbalLog, float]],
     *,
@@ -169,7 +223,7 @@ def align_log(
             ball_x.append(record.ball_x if record.ball_x is not None else np.nan)
     if not times:
         empty = np.full(frame_count, np.nan)
-        return {"yaw": empty, "pitch": empty.copy(), "zoom": empty.copy(), "lock": np.zeros(frame_count), "ball_x": empty.copy()}
+        return {"yaw": empty, "pitch": empty.copy(), "zoom": empty.copy(), "lock": np.zeros(frame_count), "ball_x": empty.copy(), "zoom_factor": None}
     order = np.argsort(times)
     times_arr = np.asarray(times)[order]
     at = start_s + np.arange(frame_count) / fps
@@ -182,6 +236,7 @@ def align_log(
         "zoom": np.asarray(zoom)[order][index],
         "lock": np.asarray(lock)[order][index],
         "ball_x": np.asarray(ball_x)[order][index],
+        "zoom_factor": build_zoom_track(logs, start_s=start_s, fps=fps, frame_count=frame_count),
     }
 
 
@@ -322,6 +377,18 @@ def fit_pan_axis(
         return PanAxisFit(model, float("nan"), 0)
 
     sample = _pan_fit_sample(landmarks, max_lines=max_lines)
+    sample_frames = sorted({int(lm.frame) for lm in sample})
+    # Resolve the held yaw at each landmark frame once (same gap-hold rule as log_orientation), avoiding 60k+
+    # wasted Rodrigues calls per candidate evaluation on a full-match segment.
+    finite = np.flatnonzero(np.isfinite(yaw))
+    frame_yaws: dict[int, float] = {}
+    for frame in sample_frames:
+        if np.isfinite(yaw[frame]):
+            frame_yaws[frame] = float(yaw[frame])
+        elif len(finite):
+            pos = int(np.searchsorted(finite, frame, side="right")) - 1
+            if pos >= 0:
+                frame_yaws[frame] = float(yaw[finite[pos]])
     cache: dict[tuple[float, float, float], float] = {}
     evaluations = 0
     budget = 90.0
@@ -337,8 +404,16 @@ def fit_pan_axis(
             return cache[key]
         evaluations += 1
         candidate = model.with_angles(roll, tilt, scale_delta)
-        q = log_orientation(yaw, candidate)
-        chain = {lm.frame: (q[lm.frame], float(focal[lm.frame])) for lm in sample}
+        axis = candidate.axis / np.linalg.norm(candidate.axis)
+        rot_by_frame = {
+            frame: (
+                cv2.Rodrigues(np.radians(candidate.scale * (frame_yaws[frame] - candidate.yaw0)) * axis)[0]
+                if frame in frame_yaws
+                else np.eye(3)
+            )
+            for frame in sample_frames
+        }
+        chain = {lm.frame: (rot_by_frame[int(lm.frame)], float(focal[lm.frame])) for lm in sample}
         try:
             from soccer_analytics.geometry.pitch_calibration import calibrate  # noqa: PLC0415 - avoids an import cycle
 

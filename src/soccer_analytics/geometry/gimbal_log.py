@@ -40,7 +40,7 @@ _MOTION = re.compile(r"^Frame(\d+) fps(\d+) SZ(\d+) Yaw(-?[\d.]+) Pit(-?[\d.]+)$
 # step, and the ball-lock counter. ``+Zoom:1.0`` appears only while a zoom is in progress.
 _FIN = re.compile(
     r"^Frame(\d+) FIN:x(-?\d+) y(-?\d+) V(-?\d+) YawErr(-?\d+) out(-?\d+) "
-    r"Ctrl:X(-?\d+) Y(-?\d+) (?:\+Zoom:[\d.]+ )?zoomSz(\d+) In:(\d+) Lock:(\d+)/(\d+)$"
+    r"Ctrl:X(-?\d+) Y(-?\d+) (?:\+Zoom:([\d.]+) )?zoomSz(\d+) In:(\d+) Lock:(\d+)/(\d+)$"
 )
 # Ball size line: the ball's apparent size and the target size, and whether the detector failed this frame. When
 # the hardware has a position it also carries the ball's image x (``Ballx``) and the control output (``OutX``).
@@ -64,7 +64,8 @@ _BOUNDARY = re.compile(r"^boundary(\d+) [LR]X(\d+) autoCenterX(\d+)$")
 _AUTO_CENTER = re.compile(r"^autoCenterX(\d+)$")
 # Header lines: SDK version, the sport/config line, and the start/restart markers.
 _SDK = re.compile(r"^SDK(V[\d.]+-[\w-]+)$")
-_CONFIG = re.compile(r"^Soccer (.+)$")
+_CONFIG = re.compile(r"^Soccer(?:base)? (.+)$")
+_CONFIG_ZOOM = re.compile(r"\bZoom([\d.]+)\b")
 
 
 @dataclass
@@ -81,6 +82,7 @@ class GimbalFrame:
     pitch_deg: float | None = None  # commanded tilt, degrees
     zoom_sz: int | None = None  # zoom step from the motion line
     fin_zoom_sz: int | None = None  # zoom step from the FIN line (the loop's own view)
+    zoom_factor: float | None = None  # digital zoom multiplier from ``+Zoom:1.0`` / ``+Zoom:1.4`` while zooming
     lock: tuple[int, int] | None = None  # (a, b) from Lock:a/b; a > 0 means the hardware is holding the ball
     ball_sz: int | None = None  # apparent ball size
     target_sz: int | None = None  # the size the tracker is aiming for
@@ -124,6 +126,7 @@ class GimbalFrame:
             "pitch_deg": self.pitch_deg,
             "zoom_sz": self.zoom_sz,
             "fin_zoom_sz": self.fin_zoom_sz,
+            "zoom_factor": self.zoom_factor,
             "lock": list(self.lock) if self.lock else None,
             "ball_sz": self.ball_sz,
             "target_sz": self.target_sz,
@@ -162,6 +165,12 @@ class GimbalLog:
 
     def by_frame(self) -> dict[int, GimbalFrame]:
         return {record.frame: record for record in self.frames}
+
+    @property
+    def initial_zoom(self) -> float | None:
+        """The starting digital zoom multiplier parsed from the header config (e.g. ``Zoom1.4``), if present."""
+        match = _CONFIG_ZOOM.search(self.config)
+        return float(match.group(1)) if match else None
 
     @property
     def first_frame(self) -> int | None:
@@ -224,8 +233,10 @@ def parse_gimbal_log(text: str, *, path: str = "") -> GimbalLog:
             record.yaw_err = float(fin.group(5))
             record.ctrl_x = float(fin.group(7))
             record.ctrl_y = float(fin.group(8))
-            record.fin_zoom_sz = int(fin.group(9))
-            record.lock = (int(fin.group(11)), int(fin.group(12)))
+            if fin.group(9) is not None:
+                record.zoom_factor = float(fin.group(9))
+            record.fin_zoom_sz = int(fin.group(10))
+            record.lock = (int(fin.group(12)), int(fin.group(13)))
             if record.time_s is None and current_time is not None and first_time is not None:
                 record.time_s = current_time - first_time
             return True

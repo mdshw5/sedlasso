@@ -75,6 +75,7 @@ from soccer_analytics.analysis.projection import fit_segment_pan_axis, segment_p
 from soccer_analytics.analysis.rosters import RosterLibrary, team_rosters_for
 from soccer_analytics.analysis.stage_a import SegmentConfig, load_segment, read_status, resolve_window, segment_dir_for
 from soccer_analytics.geometry.gimbal_motion import (
+    PanModel,
     load_pan_model,
     save_pan_model,
     segment_has_log,
@@ -268,6 +269,7 @@ def landmark_clicker(
     mount_nonce: int = 0,
     overlay: dict | None = None,
     overlay_polylines: list[list[list[float]]] | None = None,
+    overview_encoded: str | None = None,
 ) -> None:
     """Draw the landmark clicker over one crop, with the whole frame as its navigation viewport.
 
@@ -288,7 +290,7 @@ def landmark_clicker(
     result = ANNOTATION_COMPONENT(
         frame_data=_encode(canvas),
         # Only the still-frame fallback needs the whole frame as an image; with a proxy the video is the picture.
-        overview_data=_encode(overview) if overview is not None else "",
+        overview_data=overview_encoded if overview_encoded is not None else (_encode(overview) if overview is not None else ""),
         proxy_url=proxy_url,
         frame_count=int(frame_count),
         # The proxy runs in real time from the segment's start, so a frame index maps to seconds through the analysis
@@ -1066,17 +1068,89 @@ def segment_fingerprint(segment_dir: Path, chunks: int) -> str:
 
 
 @st.cache_resource(show_spinner=False, max_entries=2)
-def segment_and_poses_cached(segment_dir: str, fingerprint: str):  # noqa: ANN201
+def segment_and_poses_cached(segment_dir: str, fingerprint: str, pan_model_json: str = ""):  # noqa: ANN201
     """Load a segment and rebuild its pose chain once per process, not once per rerun.
 
     Step 2 is a gesture loop: every aim click re-renders the page, and loading a whole-game segment (hundreds of MB)
     and integrating 21k poses took the better part of a minute of *every* rerun. The fingerprint in the key is what
     keeps this honest: a re-analysis (new meta/status/chunks) misses the cache instead of serving stale poses.
+
+    When ``pan_model_json`` is supplied (from the saved calibration), it is passed explicitly to
+    :func:`segment_poses` so the pose chain matches ``calibration.json`` even if ``pan_model.json`` differs.
     """
     del fingerprint
     segment = load_segment(segment_dir)
-    q, focal = segment_poses(segment)
+    pan_model = PanModel.from_json(json.loads(pan_model_json)) if pan_model_json else None
+    q, focal = segment_poses(segment, pan_model=pan_model)
     return segment, q, focal
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _timeline_overlay_cached(
+    segment_dir: str,
+    fingerprint: str,
+    pan_model_json: str,
+    calibration_json: str,
+    proxy_mtime_ns: int,
+    length_m: float,
+    width_m: float,
+    frame_count: int,
+    format_name: str,
+) -> dict:
+    """Cache the encoded browser overlay payload so Step 2 gestures do not recompute thousands of homographies."""
+    del proxy_mtime_ns
+    segment, q, focal = segment_and_poses_cached(segment_dir, fingerprint, pan_model_json)
+    calibration = PitchCalibration.from_json(json.loads(calibration_json))
+    return timeline_overlay_payload(
+        calibration,
+        segment,
+        Path(segment_dir),
+        q,
+        focal,
+        length_m,
+        width_m,
+        frame_count,
+        format_name=format_name,
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _overview_encoded_cached(
+    video: str,
+    reference: int,
+    time_s: float,
+    width: int,
+    height: int,
+    segment_dir: str,
+    fingerprint: str,
+    pan_model_json: str,
+    calibration_json: str,
+    overlay_on: bool,
+    length_m: float,
+    width_m: float,
+    format_name: str,
+    goal_width_m: float | None,
+) -> str:
+    """Resize, optionally annotate, and JPEG-encode the Step 2 overview still once per (frame, calibration)."""
+    full = frame_cached(video, time_s, width)
+    if full is None:
+        return ""
+    overview = cv2.resize(full, (1280, int(1280 * height / width)), interpolation=cv2.INTER_AREA)
+    if overlay_on and calibration_json:
+        _segment, q, focal = segment_and_poses_cached(segment_dir, fingerprint, pan_model_json)
+        calibration = PitchCalibration.from_json(json.loads(calibration_json))
+        view_q, view_focal = calibration.corrected_frame(q[reference], float(focal[reference]), reference)
+        overview = pitch_overlay(
+            overview,
+            calibration,
+            view_q,
+            view_focal,
+            length_m,
+            width_m,
+            format_name=format_name,
+            table=landmark_table(length_m, width_m, format_name=format_name, goal_width_m=goal_width_m),
+        )
+    return _encode(overview)
 
 
 @st.cache_resource(show_spinner=False, max_entries=6)
@@ -3544,8 +3618,15 @@ else:
     try:
         # Cached across reruns: this is the gesture loop, and an uncached load + pose integration is the difference
         # between a click responding immediately and a click taking most of a minute on a whole-game segment.
+        step2_fingerprint = segment_fingerprint(segment_dir, chunks_done)
+        step2_saved_cal = saved_calibration(library, match_id, expected_source=analysis_source)
+        step2_pan_model_json = (
+            json.dumps(step2_saved_cal.pan_model, sort_keys=True)
+            if step2_saved_cal is not None and step2_saved_cal.pan_model
+            else ""
+        )
         segment, q, focal = segment_and_poses_cached(
-            str(segment_dir), segment_fingerprint(segment_dir, chunks_done)
+            str(segment_dir), step2_fingerprint, step2_pan_model_json
         )
     except Exception as exc:  # a partially written segment must not break the page
         st.warning(f"Could not read the segment results: {exc}")
@@ -3894,34 +3975,44 @@ are sure of.
         # local to the browser. The still is sent either way: the proxy is built from the camera's keyframes only
         # (one picture per second), so the component puts this *exact* frame over the coarse proxy picture whenever
         # the viewport is at rest on it - which is what keeps the markers on the corner they were clicked on.
-        overview = cv2.resize(full, (1280, int(1280 * height / width)), interpolation=cv2.INTER_AREA)
-        if overlay_on and calibration_for_view is not None:
-            view_q, view_focal = calibration_for_view.corrected_frame(q[reference], float(focal[reference]), reference)
-            overview = pitch_overlay(
-                overview,
-                calibration_for_view,
-                view_q,
-                view_focal,
-                length_m,
-                width_m,
-                format_name=format_name,
-                table=land_table,
-            )
+        cal_for_view_json = (
+            json.dumps(calibration_for_view.to_json(), sort_keys=True)
+            if calibration_for_view is not None
+            else ""
+        )
+        proxy_path_here = timeline.proxy_path(segment_dir)
+        proxy_mtime_ns = proxy_path_here.stat().st_mtime_ns if proxy_path_here.exists() else 0
+        overview_encoded = _overview_encoded_cached(
+            chosen,
+            reference,
+            float(segment.time[reference]),
+            int(probe.width),
+            int(height),
+            str(segment_dir),
+            step2_fingerprint,
+            step2_pan_model_json,
+            cal_for_view_json,
+            bool(overlay_on and calibration_for_view is not None),
+            float(length_m),
+            float(width_m),
+            format_name,
+            goal_width_m,
+        )
         # The browser-side overlay: one homography per picture the scrub proxy can show, plus the markings in pitch
         # meters, so the component can draw the pitch on whatever picture the timeline is showing - scrubbed or
-        # playing - without a round trip per frame. Recomputed from the current calibration on every run, so a
-        # refit redraws the overlay immediately.
+        # playing - without a round trip per frame. Cached on (segment, calibration, proxy) so aiming, zooming and
+        # clicking landmarks never recompute thousands of homographies.
         browser_overlay = (
-            timeline_overlay_payload(
-                calibration_for_view,
-                segment,
-                segment_dir,
-                q,
-                focal,
-                length_m,
-                width_m,
-                frame_count,
-                format_name=format_name,
+            _timeline_overlay_cached(
+                str(segment_dir),
+                step2_fingerprint,
+                step2_pan_model_json,
+                cal_for_view_json,
+                proxy_mtime_ns,
+                float(length_m),
+                float(width_m),
+                int(frame_count),
+                format_name,
             )
             if overlay_on and calibration_for_view is not None
             else None
@@ -4035,7 +4126,7 @@ are sure of.
         )
         landmark_clicker(
             crop,
-            overview,
+            None,
             features,
             frame_points(stored, reference) + [(seed["u"], seed["v"]) for seed in seeds_here],
             center,
@@ -4051,6 +4142,7 @@ are sure of.
             mount_nonce=jump_nonce,
             overlay=browser_overlay,
             overlay_polylines=browser_polylines,
+            overview_encoded=overview_encoded,
         )
 
     # The saved clicks and their labels: the one thing worth keeping behind a toggle, because the list is

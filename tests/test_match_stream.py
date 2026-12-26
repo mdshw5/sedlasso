@@ -934,6 +934,46 @@ def test_a_still_request_rereads_swapped_directions_before_drawing(stream_case, 
         server.server_close()
 
 
+def test_the_stream_server_reloads_session_when_calibration_changes(stream_case, tmp_path, monkeypatch) -> None:
+    """Refitting calibration while the stream server runs must invalidate the cached AnnotatedMatch."""
+    from soccer_analytics.dashboard import stream as stream_module
+
+    library = MatchLibrary(tmp_path)
+    match_id = "demo"
+    match_dir = library.path(match_id)
+    match_dir.mkdir(parents=True)
+    cal_path = match_dir / "calibration.json"
+    replay_path = match_dir / "replay.json"
+    cal_path.write_text("{}")
+    replay_path.write_text("{}")
+    os.utime(cal_path, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(replay_path, ns=(1_000_000_000, 1_000_000_000))
+
+    loads = 0
+
+    def fake_load(_match_id: str, *, root=None):
+        nonlocal loads
+        loads += 1
+        return _annotated(stream_case)
+
+    monkeypatch.setattr(stream_module.AnnotatedMatch, "load", staticmethod(fake_load))
+    monkeypatch.setattr(stream_module, "load_numbers", lambda *_a, **_kw: ({}, {}))
+    monkeypatch.setattr(stream_module, "numbers_note", lambda *_a, **_kw: None)
+
+    server = MatchStreamServer(("127.0.0.1", 0), root=tmp_path, reader_factory=_FakeReader, pace=False)
+    try:
+        first = server.session(match_id)
+        second = server.session(match_id)
+        assert first is second and loads == 1
+
+        cal_path.write_text("{}")
+        os.utime(cal_path, ns=(2_000_000_000, 2_000_000_000))
+        third = server.session(match_id)
+        assert third is not first and loads == 2
+    finally:
+        server.server_close()
+
+
 def test_the_stream_endpoint_serves_multipart_mjpeg_and_the_listing_serves_json(stream_case, tmp_path) -> None:
     """The wire format is the point of the endpoint: browsers only play ``multipart/x-mixed-replace`` streams, and
     the parts must be real JPEGs. The fake reader keeps this independent of any footage on the machine."""

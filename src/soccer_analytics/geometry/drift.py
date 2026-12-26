@@ -232,7 +232,8 @@ def fit_drift(
             base_row = n_landmark_rows + 4 * (k - 1)
             for anchor in (k - 1, k, k + 1):
                 sparsity[base_row : base_row + 4, 4 * anchor : 4 * anchor + 4] = 1
-    sparsity[n_landmark_rows + n_smooth_rows :, :] = 1  # the ridge touches every parameter
+    ridge_block = sparsity[n_landmark_rows + n_smooth_rows :, :]
+    np.fill_diagonal(ridge_block, 1)  # each ridge row depends only on its own parameter
 
     def unpack(params: np.ndarray) -> tuple[list[np.ndarray], list[float]]:
         rotations = [_exp(params[4 * k : 4 * k + 3]) for k in range(len(frames))]

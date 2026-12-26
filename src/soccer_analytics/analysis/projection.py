@@ -67,6 +67,21 @@ class PitchDetections:
     camera_xy: np.ndarray
 
 
+def _log_focal_track(focal: np.ndarray, zoom_factor: np.ndarray | None, focal0: float) -> np.ndarray:
+    """Use the camera's drift-free ``+Zoom:`` track when available, scaled to ``focal0`` at frame 0.
+
+    The visual optical-flow focal drifts by 15-25% across a match's zoom transitions, whereas the gimbal log's
+    ``+Zoom:`` ramps match the actual frame-to-frame focal ratio to ~0.1%. Falls back to ``focal`` when the log
+    carries no ``+Zoom:`` entries.
+    """
+    if zoom_factor is None or len(zoom_factor) != len(focal):
+        return focal
+    arr = np.asarray(zoom_factor, dtype=np.float64)
+    if not (np.all(np.isfinite(arr)) and np.all(arr > 0.0)) or float(arr[0]) <= 0.0:
+        return focal
+    return float(focal0) * (arr / float(arr[0]))
+
+
 def segment_poses(
     segment: SegmentData,
     focal0: float | None = None,
@@ -104,7 +119,8 @@ def segment_poses(
             # The calibration is fitted through this same chain, and an existing one remains valid (the whole-game
             # click RMS moved by 0.2 px on the reference match). A segment without a log keeps the raw visual
             # chain, whose steps are already smooth optical-flow measurements.
-            q, focal = smooth_pose_chain(logged[0], focal, float(segment.meta["fps"]))
+            focal_source = _log_focal_track(focal, logged[2].get("zoom_factor"), float(focal0))
+            q, focal = smooth_pose_chain(logged[0], focal_source, float(segment.meta["fps"]))
     return q, focal
 
 
@@ -153,12 +169,15 @@ def fit_segment_pan_axis(
     base = fit_pan_model(q_chain, segment.ok, aligned["yaw"], aligned["pitch"])
     if base is None:
         return None
+    focal_source = _log_focal_track(
+        focal, aligned.get("zoom_factor"), float(segment.meta["default_focal"])
+    )
     fit_kwargs = {} if max_lines is None else {"max_lines": max_lines}
     fit = fit_pan_axis(
         base,
         aligned["yaw"],
         landmarks,
-        focal,
+        focal_source,
         segment.aspect,
         fixed_height_m=fixed_height_m,
         on_progress=on_progress,
@@ -167,7 +186,7 @@ def fit_segment_pan_axis(
     if not np.isfinite(fit.rms_m):
         return None
     q_model = log_orientation(aligned["yaw"], fit.model)
-    q_model, focal_model = smooth_pose_chain(q_model, focal, float(segment.meta["fps"]))
+    q_model, focal_model = smooth_pose_chain(q_model, focal_source, float(segment.meta["fps"]))
     solve_landmarks = _calibration_landmarks(landmarks)
     chain = {lm.frame: (q_model[lm.frame], float(focal_model[lm.frame])) for lm in solve_landmarks}
     try:
