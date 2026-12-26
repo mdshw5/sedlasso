@@ -937,6 +937,37 @@ def _start_jersey_scan(library: MatchLibrary, match_id: str, segment, segment_di
     )
 
 
+def _start_line_scan(library: MatchLibrary, match_id: str, segment_dir: Path) -> None:
+    """Queue a background white-line scan + pan-axis refit (CPU-only, so it never blocks GPU scans)."""
+    match_dir = library.path(match_id)
+    status_path = match_dir / "line_scan.json"
+    command = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "fit_pan_axis.py"),
+        "--match",
+        str(match_dir),
+        "--segment",
+        str(segment_dir),
+        "--detect-lines",
+        "--status",
+        str(status_path),
+    ]
+    _queue_status(
+        status_path,
+        message="Queued - the job manager will scan white lines and refit the pan axis.",
+        stage="load",
+        progress=0.0,
+    )
+    jobs.JOBS.submit(
+        kind="line_scan",
+        label="White-line scan + axis fit",
+        match_id=match_id,
+        argv=command,
+        watch=status_path,
+        resources=(),
+    )
+
+
 def _start_audio_scan(library: MatchLibrary, match_id: str, video: str) -> None:
     """Start the whistle scan as its own process; its Scan activity row reflects the run from the click on.
 
@@ -4376,7 +4407,7 @@ are sure of.
         # The tripod is a real, imperfect structure: its true pan axis is a little rolled/tilted relative to the
         # gimbal's physical prior, and that error depends on heading. This fits it jointly from the clicks and any
         # cached line observations.
-        axis_col, _axis_spacer = st.columns([2, 1])
+        axis_col, line_col = st.columns([1, 1])
         with axis_col:
             if st.button(
                 "Fit tripod axis",
@@ -4392,6 +4423,21 @@ are sure of.
                     st.error(calibration_failure())
                 else:
                     st.rerun(scope="app")
+        with line_col:
+            has_saved_cal = saved_calibration(library, match_id, expected_source=analysis_source) is not None
+            if st.button(
+                "Scan white lines + fit axis",
+                disabled=(
+                    len(labeled) < 4
+                    or segment is None
+                    or not segment_has_log(segment)
+                    or not has_saved_cal
+                ),
+                help="Run white-line observation detection in the background (CPU-only), cache "
+                     "line_observations.json beside the match, and refit the pan axis and calibration through them.",
+            ):
+                _start_line_scan(library, match_id, segment_dir)
+                st.toast("Queued white-line scan + pan-axis refit.", icon=":material/schedule:")
 
         calibration = saved_calibration(library, match_id, expected_source=analysis_source)
         if calibration is not None:
@@ -4545,6 +4591,8 @@ are sure of.
                 )
 
     _step2_calibration_panel()
+    if match_id is not None:
+        job_ui.match_jobs_panel(match_id, compact=True, key_prefix="step2_jobs")
 
 
 # --------------------------------------------------------------------------------------------------------------

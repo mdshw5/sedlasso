@@ -81,12 +81,35 @@ class Status:
         tmp.replace(self.path)
 
 
-def make_detector(width: int):  # noqa: ANN201 - closure around the two models
+def parse_skip_ranges(spec: str) -> list[tuple[float, float]]:
+    """Parse ``start_s:end_s,...`` skip windows (e.g. half-time) in source seconds."""
+    ranges: list[tuple[float, float]] = []
+    for part in str(spec or "").split(","):
+        text = part.strip()
+        if not text:
+            continue
+        if ":" not in text:
+            raise ValueError(f"invalid skip range {text!r}: expected start_s:end_s")
+        lo_s, hi_s = text.split(":", 1)
+        lo, hi = float(lo_s), float(hi_s)
+        if hi <= lo:
+            raise ValueError(f"invalid skip range {text!r}: end must be greater than start")
+        ranges.append((lo, hi))
+    return ranges
+
+
+def _in_skip_range(time_s: float, ranges: list[tuple[float, float]]) -> bool:
+    return any(lo <= time_s <= hi for lo, hi in ranges)
+
+
+def make_detector(width: int, *, half: bool = False):  # noqa: ANN201 - closure around the two models
     """The production detector: COCO's ball class plus an open-vocabulary model, returning frame-normalized boxes.
 
     Both are run because they fail differently - the COCO model is conservative and misses the smallest balls, the
     open-vocabulary one is over-eager but catches what COCO drops - and the agreement between them on the real game
     is what says the detections are real (see the module docstring of ``analysis.ball``).
+
+    ``half=True`` enables FP16 inference on GPUs with fast half-precision support (opt-in via ``--half``).
     """
     from ultralytics import YOLO
 
@@ -97,7 +120,9 @@ def make_detector(width: int):  # noqa: ANN201 - closure around the two models
     def detector(image: np.ndarray, imgsz: int, origin: tuple[int, int]) -> list[tuple]:
         out: list[tuple] = []
         for model, classes in ((coco, [COCO_BALL_CLASS]), (world, None)):
-            result = model.predict(image, imgsz=imgsz, conf=0.05, classes=classes, verbose=False)[0]
+            result = model.predict(
+                image, imgsz=imgsz, conf=0.05, classes=classes, half=half, verbose=False
+            )[0]
             for box in result.boxes:
                 x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
                 out.append(
@@ -127,6 +152,8 @@ def scan(
     detector=None,  # noqa: ANN001 - injected for tests
     status: Status | None = None,
     limit_frames: int = 0,
+    half: bool = False,
+    skip_ranges: list[tuple[float, float]] | None = None,
 ) -> dict:
     """Run one scan, writing progress and - if something goes wrong - the error to the status file.
 
@@ -152,6 +179,8 @@ def scan(
             detector=detector,
             status=status,
             limit_frames=limit_frames,
+            half=half,
+            skip_ranges=skip_ranges,
         )
     except Exception as exc:  # noqa: BLE001 - whatever went wrong goes into the status for the page to show
         status.update(force=True, state="error", error=f"{type(exc).__name__}: {exc}")
@@ -171,6 +200,8 @@ def _scan_track(
     detector=None,  # noqa: ANN001 - injected for tests
     status: Status | None = None,
     limit_frames: int = 0,
+    half: bool = False,
+    skip_ranges: list[tuple[float, float]] | None = None,
 ) -> dict:
     """Track the ball across one segment, checkpointing as it goes; returns the result payload.
 
@@ -184,7 +215,8 @@ def _scan_track(
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / RESULT_FILE
     status = status or Status(out_dir / STATUS_FILE)
-    detector = detector or make_detector(width)
+    detector = detector or make_detector(width, half=half)
+    skipped_windows = list(skip_ranges or [])
 
     records: list[dict] = []
     tracker_state: dict | None = None
@@ -248,6 +280,25 @@ def _scan_track(
         index = resume_at + k
         if index >= total_frames:
             break
+        if skipped_windows and _in_skip_range(float(t), skipped_windows):
+            records.append(
+                {
+                    "i": index,
+                    "t": round(float(t), 3),
+                    "status": "out_of_view",
+                    "u": None,
+                    "v": None,
+                    "conf": 0.0,
+                    "source": "skipped",
+                }
+            )
+            processed += 1
+            if processed % checkpoint_every == 0:
+                save(complete=False)
+            if limit_frames and processed >= limit_frames:
+                break
+            continue
+
         step = None
         if steps is not None and index < len(steps):
             step = steps[index]
@@ -338,6 +389,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video", default="", help="the recording to read (default: the segment's own stored source)")
     parser.add_argument("--force", action="store_true", help="discard an existing checkpoint and start over")
     parser.add_argument("--limit-frames", type=int, default=0, help="stop after this many frames (a smoke test)")
+    parser.add_argument("--half", action="store_true", help="use FP16 inference (faster on Tensor-Core GPUs)")
+    parser.add_argument(
+        "--skip-ranges",
+        default="",
+        help="comma-separated source-second ranges to skip without running detection (e.g. 2400:3000 for half-time)",
+    )
     return parser.parse_args()
 
 
@@ -371,6 +428,8 @@ def main() -> int:
             steps=segment.step,
             status=status,
             limit_frames=args.limit_frames,
+            half=args.half,
+            skip_ranges=parse_skip_ranges(args.skip_ranges),
         )
     except Exception as exc:  # noqa: BLE001 - a background job must leave the reason in its status file
         status.update(force=True, state="error", error=f"{type(exc).__name__}: {exc}")

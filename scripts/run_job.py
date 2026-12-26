@@ -34,6 +34,7 @@ COMMAND_KINDS = {
     "ball_scan",
     "audio_scan",
     "jersey_scan",
+    "line_scan",
     "detections",
     "video_export",
 }

@@ -216,3 +216,38 @@ def test_a_crashing_detector_leaves_the_reason_in_the_status_file(tmp_path: Path
     assert status["state"] == "error"
     assert "no CUDA device" in status["error"], "the status must carry the reason, not just the state"
     assert "RuntimeError" in status["error"], "the exception type is part of the reason"
+
+
+def test_parse_skip_ranges_and_scan_skips_detector_inside_windows(tmp_path: Path) -> None:
+    module = _script()
+    assert module.parse_skip_ranges("") == []
+    assert module.parse_skip_ranges("10:20, 30.5:40") == [(10.0, 20.0), (30.5, 40.0)]
+    with pytest.raises(ValueError):
+        module.parse_skip_ranges("20:10")
+    with pytest.raises(ValueError):
+        module.parse_skip_ranges("not_a_range")
+
+    video = _make_video(tmp_path / "tiny.mp4")
+    out = tmp_path / "seg"
+    calls: list[float] = []
+
+    def recording(image: np.ndarray, imgsz: int, origin: tuple[int, int]) -> list[tuple]:
+        calls.append(1.0)
+        return [(0.9, 0.5, 0.25, 0.02, 0.02)]
+
+    # 8 frames at 5 fps -> t = 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4; skip [0.35, 0.85] -> skips 3 frames (0.4, 0.6, 0.8)
+    payload = module.scan(
+        video=video,
+        out_dir=out,
+        start_s=0.0,
+        fps=FPS,
+        total_frames=FRAMES,
+        width=WIDTH,
+        aspect=HEIGHT / WIDTH,
+        detector=recording,
+        skip_ranges=[(0.35, 0.85)],
+    )
+    assert len(calls) == 5
+    skipped = [r for r in payload["frames"] if r.get("source") == "skipped"]
+    assert len(skipped) == 3
+    assert all(r["status"] == "out_of_view" and r["u"] is None and r["v"] is None for r in skipped)

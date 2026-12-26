@@ -91,6 +91,24 @@ def _print_click_residuals(calibration, labels: list[str], title: str) -> None:
         print(f"  {index:2d} {label:28s} {residual:6.2f} m{flag}")
 
 
+def _write_status(path: Path | None, *, state: str, stage: str, progress: float, message: str, error: str = "") -> None:
+    if path is None:
+        return
+    payload: dict = {
+        "state": state,
+        "stage": stage,
+        "progress": max(0.0, min(1.0, float(progress))),
+        "message": message,
+        "updated": time.time(),
+    }
+    if error:
+        payload["error"] = error
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--match", required=True, help="match id, or the path to its analysis directory")
@@ -101,8 +119,12 @@ def main() -> int:
     parser.add_argument("--line-start", type=int, default=0, help="first analysis frame to scan for lines")
     parser.add_argument("--line-end", type=int, default=None, help="one past the last analysis frame to scan")
     parser.add_argument("--height", type=float, default=CAMERA_HEIGHT_M, help="rig height in meters (known)")
+    parser.add_argument("--status", default=None, help="optional JSON status file updated as the scan runs")
     parser.add_argument("--dry-run", action="store_true", help="report the fit without writing calibration/sidecar")
     args = parser.parse_args()
+
+    status_path = Path(args.status) if args.status else None
+    _write_status(status_path, state="running", stage="load", progress=0.02, message="Loading match and segment...")
 
     started = time.time()
     library = MatchLibrary()
@@ -110,6 +132,7 @@ def main() -> int:
     match_dir = library.path(args.match)
     calibration = library.load_calibration(args.match)
     if calibration is None:
+        _write_status(status_path, state="error", stage="error", progress=0.0, message="No calibration saved yet.", error="register the pitch first")
         print(f"no calibration saved for {args.match}: register the pitch first", file=sys.stderr)
         return 1
     segment_dir = Path(args.segment) if args.segment else Path(record.segments[0])
@@ -118,6 +141,7 @@ def main() -> int:
 
     aligned = aligned_log_for_segment(segment)
     if aligned is None:
+        _write_status(status_path, state="error", stage="error", progress=0.0, message="This segment has no gimbal log.", error="no gimbal log")
         print("this segment has no gimbal log; there is no pan model to fit", file=sys.stderr)
         return 1
 
@@ -129,6 +153,7 @@ def main() -> int:
     )
     click_landmarks = _landmarks_from_clicks(library.load_clicks(args.match), table)
     if len(click_landmarks) < 4:
+        _write_status(status_path, state="error", stage="error", progress=0.0, message="Need at least 4 clicks.", error="too few clicks")
         print(f"only {len(click_landmarks)} usable clicks; need at least 4", file=sys.stderr)
         return 1
     print(f"{len(click_landmarks)} clicks", flush=True)
@@ -137,17 +162,24 @@ def main() -> int:
     line_landmarks: list[Landmark] = []
     if args.detect_lines:
         print("scanning for line observations (one decode pass)...", flush=True)
+        _write_status(status_path, state="running", stage="lines", progress=0.08, message="Scanning video for white lines...")
         observations = detect_line_observations(
             segment,
             calibration,
-            *segment_poses(segment),
+            *segment_poses(segment, pan_model=calibration.pan_axis_model()),
             length_m=record.pitch_length_m,
             width_m=record.pitch_width_m,
             format_name=record.format,
             stride=args.line_stride,
             start_frame=args.line_start,
             end_frame=args.line_end,
-            on_progress=lambda fraction: None,
+            on_progress=lambda fraction: _write_status(
+                status_path,
+                state="running",
+                stage="lines",
+                progress=0.08 + 0.72 * float(fraction),
+                message=f"Scanning video for white lines ({int(round(100 * float(fraction)))}%)...",
+            ),
         )
         line_landmarks = observations_to_landmarks(observations)
         payload = [
@@ -173,9 +205,11 @@ def main() -> int:
         print("no line observations supplied; fitting from clicks alone", flush=True)
 
     all_landmarks = click_landmarks + line_landmarks
+    _write_status(status_path, state="running", stage="fit", progress=0.85, message=f"Fitting pan axis with {len(line_landmarks)} line observation(s)...")
     fit_started = time.time()
     result = fit_segment_pan_axis(segment, all_landmarks, fixed_height_m=args.height)
     if result is None:
+        _write_status(status_path, state="error", stage="error", progress=0.85, message="The pan-axis fit could not place a camera.", error="fit failed")
         print("the 3-DOF fit could not place a camera through these landmarks", file=sys.stderr)
         return 1
     refined, _q_model, _focal_model, fit = result
@@ -210,6 +244,13 @@ def main() -> int:
         "height_m": args.height,
     }
     (match_dir / "pan_axis_fit.json").write_text(json.dumps(diagnostic, indent=2))
+    _write_status(
+        status_path,
+        state="done",
+        stage="done",
+        progress=1.0,
+        message=f"Saved pan axis ({len(line_landmarks)} line obs, click RMS {click_rms:.2f} m).",
+    )
     print(f"saved {match_dir / 'calibration.json'}, {segment_dir / 'pan_model.json'}, and pan_axis_fit.json")
     return 0
 

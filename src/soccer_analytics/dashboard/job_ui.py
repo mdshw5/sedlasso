@@ -22,6 +22,7 @@ _KIND_LABELS = {
     "ball_scan": "Ball scan",
     "audio_scan": "Whistle scan",
     "jersey_scan": "Shirt numbers",
+    "line_scan": "White-line scan + axis fit",
     "video_export": "Video export",
     "reel": "Highlight reel",
     "player_clip": "Player clip",
