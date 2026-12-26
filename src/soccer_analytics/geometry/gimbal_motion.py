@@ -139,6 +139,33 @@ class PanModel:
         )
 
 
+# A mid-clip SDKStop -> SDKStart restart stalls the log clock while the MP4 keeps recording (measured: +8.84 s on
+# 2026-10-24 clip 1, shifting the remaining 26 min of headings out of sync). Collapsing the stall back to one
+# nominal log-frame step keeps post-restart timestamps aligned with the video.
+RESTART_GAP_S = 2.0
+RESTART_STEP_S = 0.1
+
+
+def _log_frame_times(log: GimbalLog, clip_start: float) -> list[tuple[float, GimbalFrame]]:
+    """Map one log's frames onto the game clock, collapsing timestamp stalls at mid-clip SDK restarts."""
+    out: list[tuple[float, GimbalFrame]] = []
+    shift = 0.0
+    prev_t: float | None = None
+    prev_epoch: int | None = None
+    for record in log.frames:
+        if record.time_s is None:
+            continue
+        t = float(record.time_s)
+        if prev_epoch is not None and record.epoch != prev_epoch and prev_t is not None:
+            gap = t - prev_t
+            if gap > RESTART_GAP_S:
+                shift += gap - RESTART_STEP_S
+        out.append((clip_start + t - shift, record))
+        prev_t = t
+        prev_epoch = record.epoch
+    return out
+
+
 def build_zoom_track(
     logs: list[tuple[GimbalLog, float]],
     *,
@@ -161,10 +188,10 @@ def build_zoom_track(
     for log, clip_start in logs:
         if init_zoom is None and log.initial_zoom is not None:
             init_zoom = float(log.initial_zoom)
-        for record in log.frames:
-            if record.time_s is None or record.zoom_factor is None:
+        for t, record in _log_frame_times(log, clip_start):
+            if record.zoom_factor is None:
                 continue
-            events.append((clip_start + record.time_s, float(record.zoom_factor)))
+            events.append((t, float(record.zoom_factor)))
     if not events:
         return None
     events.sort(key=lambda item: item[0])
@@ -215,10 +242,8 @@ def align_log(
     lock: list[float] = []
     ball_x: list[float] = []
     for log, clip_start in logs:
-        for record in log.frames:
-            if record.time_s is None:
-                continue
-            times.append(clip_start + record.time_s)
+        for t, record in _log_frame_times(log, clip_start):
+            times.append(t)
             yaw.append(record.yaw_deg if record.yaw_deg is not None else np.nan)
             pitch.append(record.pitch_deg if record.pitch_deg is not None else np.nan)
             zoom.append(record.zoom_sz if record.zoom_sz is not None else np.nan)

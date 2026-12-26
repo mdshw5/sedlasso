@@ -550,7 +550,10 @@ def test_fit_pan_axis_recovers_perturbed_axis_and_scale() -> None:
 
 def test_parse_preserves_frames_across_mid_clip_sdk_restart() -> None:
     text = (
-        HEADER
+        "2026-10-24 09:29:31.000\n"
+        "SDKV3.3.1-1230-type11\n"
+        "Soccer yawLim120 speedTH50 areaTH0 pitchInit12 Zoom1.4\n"
+        "SDKStart\n"
         + "\n2026-10-24 09:29:32.000\n"
         + "Frame1 fps9 SZ30 Yaw-33.0 Pit11.6\n"
         + "Frame1 FIN:x0 y0 V0 YawErr0 out0 Ctrl:X0 Y0 zoomSz10 In:0 Lock:0/0\n"
@@ -567,3 +570,8 @@ def test_parse_preserves_frames_across_mid_clip_sdk_restart() -> None:
     assert log.frames[0].yaw_deg == pytest.approx(-33.0)
     assert log.frames[1].yaw_deg == pytest.approx(1.6)
     assert log.frames[1].time_s > log.frames[0].time_s
+    assert log.frames[0].epoch == 0 and log.frames[1].epoch == 1
+    aligned = align_log([(log, 100.0)], start_s=100.0, fps=10.0, frame_count=20)
+    # t0=1.0 s, t1=11.0 s -> 10 s restart gap collapsed to RESTART_STEP_S (0.1 s): epoch 1 at t=101.1 s (frame 11)
+    assert aligned["yaw"][10] == pytest.approx(-33.0)
+    assert aligned["yaw"][15] == pytest.approx(1.6)

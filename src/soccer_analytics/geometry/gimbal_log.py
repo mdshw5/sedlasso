@@ -78,6 +78,7 @@ class GimbalFrame:
 
     frame: int
     time_s: float | None = None  # seconds since the log's first timestamp (monotonic within a file)
+    epoch: int = 0  # increments on a mid-clip SDKStart restart (when the camera resets frame numbering to 1)
     yaw_deg: float | None = None  # commanded pan, degrees
     pitch_deg: float | None = None  # commanded tilt, degrees
     zoom_sz: int | None = None  # zoom step from the motion line
@@ -208,7 +209,7 @@ def parse_gimbal_log(text: str, *, path: str = "") -> GimbalLog:
         key = (epoch, number)
         record = records.get(key)
         if record is None:
-            record = GimbalFrame(frame=number)
+            record = GimbalFrame(frame=number, epoch=epoch)
             records[key] = record
             order.append(key)
         return record
