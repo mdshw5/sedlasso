@@ -546,3 +546,24 @@ def test_fit_pan_axis_recovers_perturbed_axis_and_scale() -> None:
     assert np.isfinite(fit.rms_m) and fit.rms_m < 0.25
     assert abs(fit.model.scale - truth.scale) < 0.03
     assert float(np.degrees(np.arccos(np.clip(fit.model.axis @ truth.axis, -1.0, 1.0)))) < 1.5
+
+
+def test_parse_preserves_frames_across_mid_clip_sdk_restart() -> None:
+    text = (
+        HEADER
+        + "\n2026-10-24 09:29:32.000\n"
+        + "Frame1 fps9 SZ30 Yaw-33.0 Pit11.6\n"
+        + "Frame1 FIN:x0 y0 V0 YawErr0 out0 Ctrl:X0 Y0 zoomSz10 In:0 Lock:0/0\n"
+        + "\n2026-10-24 09:29:33.000\n"
+        + "SDKStop\n"
+        + "\n2026-10-24 09:29:41.000\n"
+        + "SDKStart\n"
+        + "\n2026-10-24 09:29:42.000\n"
+        + "Frame1 fps9 SZ31 Yaw1.6 Pit11.6\n"
+        + "Frame1 FIN:x0 y0 V0 YawErr0 out0 Ctrl:X0 Y0 zoomSz15 In:0 Lock:0/0\n"
+    )
+    log = parse_gimbal_log(text)
+    assert len(log.frames) == 2
+    assert log.frames[0].yaw_deg == pytest.approx(-33.0)
+    assert log.frames[1].yaw_deg == pytest.approx(1.6)
+    assert log.frames[1].time_s > log.frames[0].time_s

@@ -197,18 +197,20 @@ def parse_gimbal_log(text: str, *, path: str = "") -> GimbalLog:
     not parse on its own is held and retried joined to the next one before being counted as unknown.
     """
     log = GimbalLog(path=path)
-    records: dict[int, GimbalFrame] = {}
-    order: list[int] = []
+    records: dict[tuple[int, int], GimbalFrame] = {}
+    order: list[tuple[int, int]] = []
+    epoch = 0
     first_time: float | None = None
     current_time: float | None = None
     pending = ""
 
     def frame_record(number: int) -> GimbalFrame:
-        record = records.get(number)
+        key = (epoch, number)
+        record = records.get(key)
         if record is None:
             record = GimbalFrame(frame=number)
-            records[number] = record
-            order.append(number)
+            records[key] = record
+            order.append(key)
         return record
 
     def latest() -> GimbalFrame | None:
@@ -308,7 +310,13 @@ def parse_gimbal_log(text: str, *, path: str = "") -> GimbalLog:
         if config:
             log.config = config.group(1)
             continue
-        if line in ("SDKStart", "SDK~", "SDKStop") or line.startswith("SetPitchInitialAngle"):
+        if line == "SDKStart":
+            if order:
+                # A mid-clip SDK restart resets the hardware frame counter back to 1; advance the epoch so the
+                # restarted frames never overwrite earlier records with the same frame number.
+                epoch += 1
+            continue
+        if line in ("SDK~", "SDKStop") or line.startswith("SetPitchInitialAngle"):
             continue
         if consume(line):
             if pending:
