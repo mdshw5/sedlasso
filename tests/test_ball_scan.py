@@ -251,3 +251,52 @@ def test_parse_skip_ranges_and_scan_skips_detector_inside_windows(tmp_path: Path
     skipped = [r for r in payload["frames"] if r.get("source") == "skipped"]
     assert len(skipped) == 3
     assert all(r["status"] == "out_of_view" and r["u"] is None and r["v"] is None for r in skipped)
+
+
+def test_detector_short_circuits_world_on_confident_window_coco_hit(monkeypatch) -> None:
+    import types
+
+    module = _script()
+    calls: list[str] = []
+
+    class _FakeBox:
+        def __init__(self, conf: float, xyxy: tuple[float, float, float, float]):
+            self.conf = [conf]
+            self.xyxy = [xyxy]
+
+    class _FakeModel:
+        def __init__(self, name: str, boxes: list[_FakeBox]):
+            self.name = name
+            self.boxes = boxes
+
+        def set_classes(self, _classes):
+            pass
+
+        def predict(self, _image, **_kwargs):
+            calls.append(self.name)
+            return [types.SimpleNamespace(boxes=self.boxes)]
+
+    coco_boxes = [_FakeBox(0.85, (100.0, 100.0, 120.0, 120.0))]  # valid size: 20/1920 ≈ 0.0104
+    world_boxes = [_FakeBox(0.95, (101.0, 100.0, 121.0, 120.0))]
+    models = iter([_FakeModel("coco", coco_boxes), _FakeModel("world", world_boxes)])
+    import ultralytics
+
+    monkeypatch.setattr(ultralytics, "YOLO", lambda _path: next(models))
+    det = module.make_detector(1920, world_skip_conf=0.5)
+    assert getattr(det, "supports_full_frame", False) is True
+
+    # Window scan with confident valid-size COCO hit -> skips world
+    calls.clear()
+    out_win = det(np.zeros((64, 64, 3), dtype=np.uint8), 640, (0, 0), full_frame=False)
+    assert calls == ["coco"] and len(out_win) == 1
+
+    # Full-frame scan -> always runs both
+    calls.clear()
+    out_full = det(np.zeros((64, 64, 3), dtype=np.uint8), 640, (0, 0), full_frame=True)
+    assert calls == ["coco", "world"] and len(out_full) == 2
+
+    # Tiny/invalid COCO box must NOT skip world
+    coco_boxes[0] = _FakeBox(0.90, (100.0, 100.0, 101.0, 101.0))  # 1/1920 < MIN_SIZE
+    calls.clear()
+    out_tiny = det(np.zeros((64, 64, 3), dtype=np.uint8), 640, (0, 0), full_frame=False)
+    assert calls == ["coco", "world"] and len(out_tiny) == 2

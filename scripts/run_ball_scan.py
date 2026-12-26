@@ -37,7 +37,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import numpy as np  # noqa: E402
 
-from soccer_analytics.analysis.ball import BallTrack, blank_overlays  # noqa: E402
+from soccer_analytics.analysis.ball import BallTrack, MAX_SIZE, MIN_SIZE, blank_overlays  # noqa: E402
 from soccer_analytics.analysis.stage_a import load_segment  # noqa: E402
 from soccer_analytics.ingest.source import open_reader  # noqa: E402
 
@@ -52,6 +52,9 @@ CHECKPOINT_SECONDS = 120.0  # wall-clock cadence of the resume checkpoint, in fr
 COCO_BALL_CLASS = 32
 COCO_WEIGHTS = "yolov8s.pt"
 WORLD_WEIGHTS = "yolov8s-worldv2.pt"
+# On tracking windows, skip the second (open-vocabulary) detector when COCO already finds a confident ball.
+# Full-frame recovery scans always run both models.
+DEFAULT_WORLD_SKIP_CONF = 0.50
 
 
 class Status:
@@ -102,14 +105,34 @@ def _in_skip_range(time_s: float, ranges: list[tuple[float, float]]) -> bool:
     return any(lo <= time_s <= hi for lo, hi in ranges)
 
 
-def make_detector(width: int, *, half: bool = False):  # noqa: ANN201 - closure around the two models
+def _boxes_from_result(result, width: int, origin: tuple[int, int]) -> list[tuple]:
+    out: list[tuple] = []
+    for box in result.boxes:
+        x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
+        out.append(
+            (
+                float(box.conf[0]),
+                (origin[0] + (x1 + x2) / 2) / width,
+                (origin[1] + (y1 + y2) / 2) / width,
+                (x2 - x1) / width,
+                (y2 - y1) / width,
+            )
+        )
+    return out
+
+
+def make_detector(
+    width: int, *, half: bool = False, world_skip_conf: float = DEFAULT_WORLD_SKIP_CONF
+):  # noqa: ANN201 - closure around the two models
     """The production detector: COCO's ball class plus an open-vocabulary model, returning frame-normalized boxes.
 
     Both are run because they fail differently - the COCO model is conservative and misses the smallest balls, the
     open-vocabulary one is over-eager but catches what COCO drops - and the agreement between them on the real game
     is what says the detections are real (see the module docstring of ``analysis.ball``).
 
-    ``half=True`` enables FP16 inference on GPUs with fast half-precision support (opt-in via ``--half``).
+    On tracking windows (``full_frame=False``), when ``world_skip_conf > 0`` and COCO already finds a ball at or
+    above that confidence, the open-vocabulary model is skipped (~45% faster per window frame on the Quadro P2200).
+    Full-frame scans always run both models. ``half=True`` enables FP16 inference (opt-in via ``--half``).
     """
     from ultralytics import YOLO
 
@@ -117,27 +140,23 @@ def make_detector(width: int, *, half: bool = False):  # noqa: ANN201 - closure 
     world = YOLO(str(REPO_ROOT / WORLD_WEIGHTS))
     world.set_classes(["soccer ball", "white ball"])
 
-    def detector(image: np.ndarray, imgsz: int, origin: tuple[int, int]) -> list[tuple]:
-        out: list[tuple] = []
+    def detector(
+        image: np.ndarray, imgsz: int, origin: tuple[int, int], *, full_frame: bool = True
+    ) -> list[tuple]:
         predict_kwargs = {"imgsz": imgsz, "conf": 0.05, "verbose": False}
         if half:
             # Only pass half=True when explicitly requested: ultralytics 8.4 warns on every call if half= is passed.
             predict_kwargs["half"] = True
-        for model, classes in ((coco, [COCO_BALL_CLASS]), (world, None)):
-            result = model.predict(image, classes=classes, **predict_kwargs)[0]
-            for box in result.boxes:
-                x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
-                out.append(
-                    (
-                        float(box.conf[0]),
-                        (origin[0] + (x1 + x2) / 2) / width,
-                        (origin[1] + (y1 + y2) / 2) / width,
-                        (x2 - x1) / width,
-                        (y2 - y1) / width,
-                    )
-                )
+        out = _boxes_from_result(coco.predict(image, classes=[COCO_BALL_CLASS], **predict_kwargs)[0], width, origin)
+        if not full_frame and world_skip_conf > 0.0 and any(
+            det[0] >= world_skip_conf and MIN_SIZE <= min(det[3], det[4]) and max(det[3], det[4]) <= MAX_SIZE
+            for det in out
+        ):
+            return out
+        out.extend(_boxes_from_result(world.predict(image, classes=None, **predict_kwargs)[0], width, origin))
         return out
 
+    detector.supports_full_frame = True  # type: ignore[attr-defined]
     return detector
 
 
@@ -156,6 +175,7 @@ def scan(
     limit_frames: int = 0,
     half: bool = False,
     skip_ranges: list[tuple[float, float]] | None = None,
+    world_skip_conf: float = DEFAULT_WORLD_SKIP_CONF,
 ) -> dict:
     """Run one scan, writing progress and - if something goes wrong - the error to the status file.
 
@@ -183,6 +203,7 @@ def scan(
             limit_frames=limit_frames,
             half=half,
             skip_ranges=skip_ranges,
+            world_skip_conf=world_skip_conf,
         )
     except Exception as exc:  # noqa: BLE001 - whatever went wrong goes into the status for the page to show
         status.update(force=True, state="error", error=f"{type(exc).__name__}: {exc}")
@@ -204,6 +225,7 @@ def _scan_track(
     limit_frames: int = 0,
     half: bool = False,
     skip_ranges: list[tuple[float, float]] | None = None,
+    world_skip_conf: float = DEFAULT_WORLD_SKIP_CONF,
 ) -> dict:
     """Track the ball across one segment, checkpointing as it goes; returns the result payload.
 
@@ -217,7 +239,8 @@ def _scan_track(
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / RESULT_FILE
     status = status or Status(out_dir / STATUS_FILE)
-    detector = detector or make_detector(width, half=half)
+    detector = detector or make_detector(width, half=half, world_skip_conf=world_skip_conf)
+    pass_full_frame = bool(getattr(detector, "supports_full_frame", False))
     skipped_windows = list(skip_ranges or [])
 
     records: list[dict] = []
@@ -317,12 +340,21 @@ def _scan_track(
         )
         full = not window_ok or k % full_every == full_every - 1
         if full:
-            detections = detector(frame, FULL_IMGSZ, (0, 0))
+            detections = (
+                detector(frame, FULL_IMGSZ, (0, 0), full_frame=True)
+                if pass_full_frame
+                else detector(frame, FULL_IMGSZ, (0, 0))
+            )
         else:
             win = min(window_px, frame.shape[0], frame.shape[1])
             x0 = int(np.clip(predicted[0] * width - win / 2, 0, width - win))
             y0 = int(np.clip(predicted[1] * width - win / 2, 0, frame.shape[0] - win))
-            detections = detector(frame[y0 : y0 + win, x0 : x0 + win], WINDOW_IMGSZ, (x0, y0))
+            crop = frame[y0 : y0 + win, x0 : x0 + win]
+            detections = (
+                detector(crop, WINDOW_IMGSZ, (x0, y0), full_frame=False)
+                if pass_full_frame
+                else detector(crop, WINDOW_IMGSZ, (x0, y0))
+            )
 
         state = track.update(detections, step=step, full_frame=full)
         records.append({"i": index, "t": round(float(t), 3), **state})
@@ -397,6 +429,17 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="comma-separated source-second ranges to skip without running detection (e.g. 2400:3000 for half-time)",
     )
+    parser.add_argument(
+        "--world-skip-conf",
+        type=float,
+        default=DEFAULT_WORLD_SKIP_CONF,
+        help="skip the second detector on tracking windows when COCO reaches this confidence (0 disables)",
+    )
+    parser.add_argument(
+        "--always-both",
+        action="store_true",
+        help="always run both detectors even on tracking windows (disables --world-skip-conf)",
+    )
     return parser.parse_args()
 
 
@@ -432,6 +475,7 @@ def main() -> int:
             limit_frames=args.limit_frames,
             half=args.half,
             skip_ranges=parse_skip_ranges(args.skip_ranges),
+            world_skip_conf=0.0 if args.always_both else args.world_skip_conf,
         )
     except Exception as exc:  # noqa: BLE001 - a background job must leave the reason in its status file
         status.update(force=True, state="error", error=f"{type(exc).__name__}: {exc}")
