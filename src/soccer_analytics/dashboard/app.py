@@ -3910,637 +3910,642 @@ are sure of.
     # there is no Apply button to re-key the component after. Instead every reported gesture carries a sequence
     # number (plus the mount nonce, so a re-keyed component restarting from seq 1 is never mistaken for an old
     # gesture), and a gesture is acted on only when it has not been seen before.
-    jump_nonce = int(st.session_state.get("calib_jump_nonce", 0))
-    component_key = f"calib::{chosen}::{jump_nonce}"
-    gesture = parse_result(st.session_state.get(component_key))
-    gesture_key = f"calib_gesture::{chosen}"
-    fresh = (gesture.mount, gesture.seq) != st.session_state.get(gesture_key, (-1, -1))
-    if fresh:
-        st.session_state[gesture_key] = (gesture.mount, gesture.seq)
-    if fresh and gesture.action == "navigate":
-        # Landing the view where the gesture asked is idempotent, so the value being sticky costs nothing: on a
-        # later run it asks for the center and zoom that are already stored.
-        if gesture.center is not None:
-            st.session_state["calib_center"] = gesture.center
-        if gesture.zoom is not None:
-            st.session_state["calib_zoom"] = gesture.zoom
-        moved_frame = frame_change(gesture.frame, st.session_state.get("calib_reference", 0), frame_count)
-        if moved_frame is not None:
-            st.session_state["calib_reference"] = moved_frame
+    @st.fragment
+    def _step2_calibration_panel() -> None:
+        """Isolate Step 2 gestures (aim, zoom, scrub, click) so they do not rerun Steps 1, 3, and 4."""
+        jump_nonce = int(st.session_state.get("calib_jump_nonce", 0))
+        component_key = f"calib::{chosen}::{jump_nonce}"
+        gesture = parse_result(st.session_state.get(component_key))
+        gesture_key = f"calib_gesture::{chosen}"
+        fresh = (gesture.mount, gesture.seq) != st.session_state.get(gesture_key, (-1, -1))
+        if fresh:
+            st.session_state[gesture_key] = (gesture.mount, gesture.seq)
+        if fresh and gesture.action == "navigate":
+            # Landing the view where the gesture asked is idempotent, so the value being sticky costs nothing: on a
+            # later run it asks for the center and zoom that are already stored.
+            if gesture.center is not None:
+                st.session_state["calib_center"] = gesture.center
+            if gesture.zoom is not None:
+                st.session_state["calib_zoom"] = gesture.zoom
+            moved_frame = frame_change(gesture.frame, st.session_state.get("calib_reference", 0), frame_count)
+            if moved_frame is not None:
+                st.session_state["calib_reference"] = moved_frame
 
-    reference = int(np.clip(st.session_state.get("calib_reference", 0), 0, max(0, frame_count - 1)))
-    if proxy_ready:
-        st.write(
-            "**Scrub the timeline to a frame where the markings are clearest, then click the frame to load it.** "
-            "Scrubbing runs in the browser, so the magnified view is only re-read when you click a point - that is "
-            "what keeps the drag smooth. Any frame works, because the camera's motion is already known."
-        )
-    else:
-        reference = st.slider(
-            "Frame to click on",
-            0,
-            max(0, frame_count - 1),
-            reference,
-            help="Any frame works, because the camera motion is known.",
-        )
+        reference = int(np.clip(st.session_state.get("calib_reference", 0), 0, max(0, frame_count - 1)))
+        if proxy_ready:
+            st.write(
+                "**Scrub the timeline to a frame where the markings are clearest, then click the frame to load it.** "
+                "Scrubbing runs in the browser, so the magnified view is only re-read when you click a point - that is "
+                "what keeps the drag smooth. Any frame works, because the camera's motion is already known."
+            )
+        else:
+            reference = st.slider(
+                "Frame to click on",
+                0,
+                max(0, frame_count - 1),
+                reference,
+                help="Any frame works, because the camera motion is known.",
+            )
 
-    # With a calibration saved, the whole-frame viewport can carry it: the pitch and every landmark projected
-    # through the *corrected* chain onto the frame's own still. It is the same picture as the fit check further
-    # down, in the place the user is actually working - which is what shows how far the fit has slid by this moment
-    # without leaving the frame being clicked on. Drawn only into the still, so it appears exactly when the
-    # viewport is at rest on the crop's frame, the same rule the markers follow.
-    calibration_for_view = saved_calibration(library, match_id, expected_source=analysis_source)
-    overlay_on = False
-    if calibration_for_view is not None:
-        overlay_on = st.checkbox(
-            "Show the calibration on the whole frame",
-            value=True,
-            key="calib_overlay_on",
-            help="Projects the pitch outline and every landmark through the saved calibration onto the whole-frame "
-                 "view, at whichever frame is loaded.",
-        )
+        # With a calibration saved, the whole-frame viewport can carry it: the pitch and every landmark projected
+        # through the *corrected* chain onto the frame's own still. It is the same picture as the fit check further
+        # down, in the place the user is actually working - which is what shows how far the fit has slid by this moment
+        # without leaving the frame being clicked on. Drawn only into the still, so it appears exactly when the
+        # viewport is at rest on the crop's frame, the same rule the markers follow.
+        calibration_for_view = saved_calibration(library, match_id, expected_source=analysis_source)
+        overlay_on = False
+        if calibration_for_view is not None:
+            overlay_on = st.checkbox(
+                "Show the calibration on the whole frame",
+                value=True,
+                key="calib_overlay_on",
+                help="Projects the pitch outline and every landmark through the saved calibration onto the whole-frame "
+                     "view, at whichever frame is loaded.",
+            )
 
-    full = frame_cached(chosen, float(segment.time[reference]), int(probe.width))
-    if full is None:
-        st.error("Could not read that frame from the video.")
-    else:
-        height, width = full.shape[:2]
-        center = st.session_state.get("calib_center", (0.5, 0.5))
-        zoom = float(st.session_state.get("calib_zoom", DEFAULT_ZOOM))
-        box = zoom_box(width, height, zoom, center[0], center[1])
-        x0, y0, crop_w, crop_h = box
-        crop = full[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        full = frame_cached(chosen, float(segment.time[reference]), int(probe.width))
+        if full is None:
+            st.error("Could not read that frame from the video.")
+        else:
+            height, width = full.shape[:2]
+            center = st.session_state.get("calib_center", (0.5, 0.5))
+            zoom = float(st.session_state.get("calib_zoom", DEFAULT_ZOOM))
+            box = zoom_box(width, height, zoom, center[0], center[1])
+            x0, y0, crop_w, crop_h = box
+            crop = full[y0 : y0 + crop_h, x0 : x0 + crop_w]
 
-        # The whole frame is scrubbed as a video inside the component when the proxy exists, so scrubbing stays
-        # local to the browser. The still is sent either way: the proxy is built from the camera's keyframes only
-        # (one picture per second), so the component puts this *exact* frame over the coarse proxy picture whenever
-        # the viewport is at rest on it - which is what keeps the markers on the corner they were clicked on.
-        cal_for_view_json = (
-            json.dumps(calibration_for_view.to_json(), sort_keys=True)
-            if calibration_for_view is not None
-            else ""
-        )
-        proxy_path_here = timeline.proxy_path(segment_dir)
-        proxy_mtime_ns = proxy_path_here.stat().st_mtime_ns if proxy_path_here.exists() else 0
-        overview_encoded = _overview_encoded_cached(
-            chosen,
-            reference,
-            float(segment.time[reference]),
-            int(probe.width),
-            int(height),
-            str(segment_dir),
-            step2_fingerprint,
-            step2_pan_model_json,
-            cal_for_view_json,
-            bool(overlay_on and calibration_for_view is not None),
-            float(length_m),
-            float(width_m),
-            format_name,
-            goal_width_m,
-        )
-        # The browser-side overlay: one homography per picture the scrub proxy can show, plus the markings in pitch
-        # meters, so the component can draw the pitch on whatever picture the timeline is showing - scrubbed or
-        # playing - without a round trip per frame. Cached on (segment, calibration, proxy) so aiming, zooming and
-        # clicking landmarks never recompute thousands of homographies.
-        browser_overlay = (
-            _timeline_overlay_cached(
+            # The whole frame is scrubbed as a video inside the component when the proxy exists, so scrubbing stays
+            # local to the browser. The still is sent either way: the proxy is built from the camera's keyframes only
+            # (one picture per second), so the component puts this *exact* frame over the coarse proxy picture whenever
+            # the viewport is at rest on it - which is what keeps the markers on the corner they were clicked on.
+            cal_for_view_json = (
+                json.dumps(calibration_for_view.to_json(), sort_keys=True)
+                if calibration_for_view is not None
+                else ""
+            )
+            proxy_path_here = timeline.proxy_path(segment_dir)
+            proxy_mtime_ns = proxy_path_here.stat().st_mtime_ns if proxy_path_here.exists() else 0
+            overview_encoded = _overview_encoded_cached(
+                chosen,
+                reference,
+                float(segment.time[reference]),
+                int(probe.width),
+                int(height),
                 str(segment_dir),
                 step2_fingerprint,
                 step2_pan_model_json,
                 cal_for_view_json,
-                proxy_mtime_ns,
+                bool(overlay_on and calibration_for_view is not None),
                 float(length_m),
                 float(width_m),
-                int(frame_count),
                 format_name,
+                goal_width_m,
             )
-            if overlay_on and calibration_for_view is not None
-            else None
-        )
-        browser_polylines = (
-            [line.tolist() for line in pitch_marking_polylines(length_m, width_m, format_name=format_name)]
-            if browser_overlay and browser_overlay.get("times")
-            else []
-        )
-        proxy_url = (
-            _timeline_media_url(timeline.proxy_path(segment_dir), coordinates=f"timeline::{segment_dir}")
-            if proxy_ready
-            else ""
-        )
-
-        stored = st.session_state.setdefault("calib_points", [])
-        next_pid = st.session_state.get("calib_next_pid", 0)
-        scale = canvas_scale(crop_w)
-
-        if fresh and gesture.action == "apply":
-            # A click or a finished drag commits the moment it happens, so the crop just computed is the one the
-            # click was made on: this is exactly the geometry that was on screen. The frame the gesture carried is
-            # ignored on purpose - the points belong to the crop that is already loaded.
-            if gesture.points:
-                stored, next_pid = merge_clicked(stored, gesture.points, reference, box, scale, width, next_pid)
-                st.session_state["calib_points"] = stored
-                st.session_state["calib_next_pid"] = next_pid
-            # Whatever was on screen has become real clicks; any placed markers it came from are no longer pending.
-            st.session_state["calib_seeded"] = [
-                seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
-            ]
-        elif fresh and gesture.action == "clear":
-            # Clear removes the applied points in the frame of reference - the frame the crop is on - and leaves
-            # the clicks of every other frame alone. The component has already emptied its own copy; this is where
-            # the stored clicks follow.
-            stored = [point for point in stored if point["frame"] != reference]
-            st.session_state["calib_points"] = stored
-            st.session_state["calib_seeded"] = [
-                seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
-            ]
-
-        # A stray double-click of one landmark on one frame is resolved the way the user's last gesture meant it:
-        # the newest click wins and the older one is dropped right here, before the viewport is drawn - the marker
-        # that lost never even appears, and a slip never blocks the fit. The match is on the *stored* tag, which a
-        # popover pick and a dropdown edit both write; an untagged click merely displays the list's fallback name,
-        # and the render body cannot tell that from a deliberate choice, so untagged clicks are left alone. Other
-        # frames are untouched - re-clicking a landmark later in the video is the drift-anchoring workflow.
-        _kept, dropped = split_duplicate_clicks(
-            (point["frame"], point["label"], point["pid"]) for point in stored if point.get("label")
-        )
-        if dropped:
-            drop_pids = {pid for _frame, _landmark, pid in dropped}
-            stored = [point for point in stored if point["pid"] not in drop_pids]
-            st.session_state["calib_points"] = stored
-            # One-shot: the note is popped where the calibrate button is, so it is read once and not repeated on
-            # every later rerun of the same state.
-            st.session_state["calib_dropped_note"] = (
-                "Dropped the older duplicate click(s) automatically: "
-                + ", ".join(f"`{landmark}` on frame {frame}" for frame, landmark, _pid in dropped)
-                + " - a landmark counts once per frame, so clicking it again replaces the older click."
+            # The browser-side overlay: one homography per picture the scrub proxy can show, plus the markings in pitch
+            # meters, so the component can draw the pitch on whatever picture the timeline is showing - scrubbed or
+            # playing - without a round trip per frame. Cached on (segment, calibration, proxy) so aiming, zooming and
+            # clicking landmarks never recompute thousands of homographies.
+            browser_overlay = (
+                _timeline_overlay_cached(
+                    str(segment_dir),
+                    step2_fingerprint,
+                    step2_pan_model_json,
+                    cal_for_view_json,
+                    proxy_mtime_ns,
+                    float(length_m),
+                    float(width_m),
+                    int(frame_count),
+                    format_name,
+                )
+                if overlay_on and calibration_for_view is not None
+                else None
+            )
+            browser_polylines = (
+                [line.tolist() for line in pitch_marking_polylines(length_m, width_m, format_name=format_name)]
+                if browser_overlay and browser_overlay.get("times")
+                else []
+            )
+            proxy_url = (
+                _timeline_media_url(timeline.proxy_path(segment_dir), coordinates=f"timeline::{segment_dir}")
+                if proxy_ready
+                else ""
             )
 
-        # The re-anchoring shortcut. With a calibration saved, each landmark it used can be *placed* at where the
-        # fit projects it - through the corrected chain, so it already carries the drift measured so far - and
-        # dragged onto the real marking. The drag is the measurement (it says how far the fit has slid by this
-        # moment) and the label arrives attached, so a later moment gets anchored without hunting five markings
-        # from scratch. The run happens before the features are built, so the markers appear in this same render.
-        if calibration_for_view is not None:
-            used_labels = {
-                click.get("label")
-                for click in (st.session_state.get("calib_landmarks") or library.load_clicks(match_id))
-                if click.get("label")
-            }
-            placeable = [name for name in land_table if name in used_labels]
-            if placeable and st.button(
-                "Place the calibrated landmarks as markers",
-                help="Puts each landmark from the saved calibration into the magnified view at the position the fit "
-                     "projects it to. Drag each marker onto the real marking - the drag commits the moment you let "
-                     "go, and it is what tells the fit how far it has slid by this frame.",
-            ):
-                seed_q, seed_focal = calibration_for_view.corrected_frame(q[reference], float(focal[reference]), reference)
-                placed = [
-                    spot
-                    for spot in projected_landmarks(calibration_for_view, placeable, land_table, seed_q, seed_focal)
-                    if inside_crop(spot["u"], spot["v"], box, scale, width)
+            stored = st.session_state.setdefault("calib_points", [])
+            next_pid = st.session_state.get("calib_next_pid", 0)
+            scale = canvas_scale(crop_w)
+
+            if fresh and gesture.action == "apply":
+                # A click or a finished drag commits the moment it happens, so the crop just computed is the one the
+                # click was made on: this is exactly the geometry that was on screen. The frame the gesture carried is
+                # ignored on purpose - the points belong to the crop that is already loaded.
+                if gesture.points:
+                    stored, next_pid = merge_clicked(stored, gesture.points, reference, box, scale, width, next_pid)
+                    st.session_state["calib_points"] = stored
+                    st.session_state["calib_next_pid"] = next_pid
+                # Whatever was on screen has become real clicks; any placed markers it came from are no longer pending.
+                st.session_state["calib_seeded"] = [
+                    seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
                 ]
-                if placed:
-                    st.session_state["calib_seeded"] = [
-                        seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
-                    ] + [{"frame": reference, **spot} for spot in placed]
-                else:
-                    st.warning(
-                        "None of the landmarks from the saved calibration fall inside the magnified view - zoom "
-                        "out or aim at one of them (click it on the whole frame), then press again."
-                    )
+            elif fresh and gesture.action == "clear":
+                # Clear removes the applied points in the frame of reference - the frame the crop is on - and leaves
+                # the clicks of every other frame alone. The component has already emptied its own copy; this is where
+                # the stored clicks follow.
+                stored = [point for point in stored if point["frame"] != reference]
+                st.session_state["calib_points"] = stored
+                st.session_state["calib_seeded"] = [
+                    seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
+                ]
 
-        seeds_here = [seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] == reference]
-        # Show this frame's existing clicks that fall inside the current crop, so they can be added to - plus any
-        # placed markers, which wait here (in frame coordinates, so a zoom keeps them on their landmark) until a
-        # click or a drag commits them.
-        features = points_in_crop(stored, reference, box, scale, width)
-        features += [marker_feature(seed["label"], seed["u"], seed["v"], box, scale, width) for seed in seeds_here]
+            # A stray double-click of one landmark on one frame is resolved the way the user's last gesture meant it:
+            # the newest click wins and the older one is dropped right here, before the viewport is drawn - the marker
+            # that lost never even appears, and a slip never blocks the fit. The match is on the *stored* tag, which a
+            # popover pick and a dropdown edit both write; an untagged click merely displays the list's fallback name,
+            # and the render body cannot tell that from a deliberate choice, so untagged clicks are left alone. Other
+            # frames are untouched - re-clicking a landmark later in the video is the drift-anchoring workflow.
+            _kept, dropped = split_duplicate_clicks(
+                (point["frame"], point["label"], point["pid"]) for point in stored if point.get("label")
+            )
+            if dropped:
+                drop_pids = {pid for _frame, _landmark, pid in dropped}
+                stored = [point for point in stored if point["pid"] not in drop_pids]
+                st.session_state["calib_points"] = stored
+                # One-shot: the note is popped where the calibrate button is, so it is read once and not repeated on
+                # every later rerun of the same state.
+                st.session_state["calib_dropped_note"] = (
+                    "Dropped the older duplicate click(s) automatically: "
+                    + ", ".join(f"`{landmark}` on frame {frame}" for frame, landmark, _pid in dropped)
+                    + " - a landmark counts once per frame, so clicking it again replaces the older click."
+                )
 
-        st.caption(
-            "The magnified view is for clicking landmarks; the whole frame beside it is for aiming **and for "
-            "scrubbing**. **Scrub** to a frame where the markings are clear, then **click** a point on the whole "
-            "frame to load that frame and bring the point into the middle of the magnified view; **scroll** there to "
-            "zoom in or out, or use the +/- buttons. **Click a landmark on the magnified view** and pick which one it "
-            "is in the list that appears at the click - the click is committed the moment you pick. **Clear** removes "
-            "the clicks of the frame you are looking at, and leaves the rest alone."
-        )
-        landmark_clicker(
-            crop,
-            None,
-            features,
-            frame_points(stored, reference) + [(seed["u"], seed["v"]) for seed in seeds_here],
-            center,
-            zoom,
-            box,
-            (width, height),
-            key=component_key,
-            proxy_url=proxy_url,
-            frame_count=frame_count,
-            analysis_fps=float(segment.meta["fps"]),
-            initial_frame=reference,
-            marker_kinds=names,
-            mount_nonce=jump_nonce,
-            overlay=browser_overlay,
-            overlay_polylines=browser_polylines,
-            overview_encoded=overview_encoded,
-        )
-
-    # The saved clicks and their labels: the one thing worth keeping behind a toggle, because the list is
-    # long once a match is calibrated and it is only needed when a click has to be checked or re-labeled.
-    # The calibrate button itself stays outside: it is the step's main action, and hiding it behind a toggle
-    # meant the page read as "nothing to do here" until the expander was opened.
-    stored = st.session_state.get("calib_points", [])
-    ordered = order_clicks(stored)
-    labeled: list[tuple[dict, str]] = []
-    display_duplicates: list[str] = []
-    if ordered:
-        clicked_frames = {int(point["frame"]) for point in ordered}
-        st.caption(
-            f"{len(ordered)} saved landmark click(s) on {len(clicked_frames)} frame(s). The magnified view draws "
-            "only the clicks on the frame it is showing; use a frame button in **Landmark clicks** to jump to "
-            "one, or scrub to that frame."
-        )
-
-    # Callbacks run before the next run's body, so the list below is already rebuilt without the click. Doing the
-    # work inline instead would need a st.rerun() to redraw it, which is a second full run for one button. They are
-    # defined here, outside the expander, because the Clear button they serve sits outside it too.
-    def _drop_click(pid: int) -> None:
-        st.session_state["calib_points"] = [
-            p for p in st.session_state.get("calib_points", []) if p["pid"] != pid
-        ]
-
-    def _goto_click(point: dict, frame_size: tuple[int, int]) -> None:
-        """Show the frame a stored landmark was clicked on, centered on the click itself.
-
-        The click list is the way back to a landmark. After a dozen clicks on scattered frames, finding one again
-        by scrubbing is guesswork - and the point of going back is to check the click against the marking, which
-        needs the crop on its own frame and its own spot. The frame is re-read from the source, so what comes up
-        is exactly what was marked, not a nearby frame.
-
-        The jump nonce retires the component's key: the viewport then lands on the frame the way it does on first
-        mount (the same mechanism a click uses). Without it a jump to the frame already loaded would move the
-        center but leave the scrub bar where the user had left it - the whole-frame view would be somewhere else.
-        """
-        st.session_state["calib_reference"] = int(np.clip(point["frame"], 0, max(0, frame_count - 1)))
-        st.session_state["calib_center"] = point_center(point["u"], point["v"], frame_size)
-        st.session_state["calib_selected_pid"] = point["pid"]
-        st.session_state["calib_jump_nonce"] = int(st.session_state.get("calib_jump_nonce", 0)) + 1
-
-    def _clear_clicks() -> None:
-        st.session_state["calib_points"] = []
-        st.session_state["calib_landmarks"] = []
-        st.session_state["calib_seeded"] = []
-        st.session_state.pop("calib_fit_signature", None)
-        library.clear_calibration(match_id)
-        st.session_state.pop("calibration", None)
-
-    def _retag(pid: int, widget_key: str) -> None:
-        """Keep the stored tag in step with the dropdown: an edit in the list is the click's new label.
-
-        The selectbox value is what the fit uses, but the *stored* tag is what the click carries when it is
-        re-committed (a drag re-sends the marker's label) and what the duplicate drop matches on - so a correcting
-        choice has to land in the stored click too, or the next drag would quietly revert it. The callback fires
-        only on a real edit, which is the signal that separates a deliberate choice from the list's fallback for
-        an untagged click - the render body cannot tell those apart.
-        """
-        choice = st.session_state.get(widget_key, "")
-        if not choice:
-            return
-        points = st.session_state.get("calib_points", [])
-        for point in points:
-            if point["pid"] == pid:
-                point["label"] = choice
-        st.session_state["calib_points"] = points
-
-    with st.expander("Landmark clicks", expanded=False):
-        if ordered:
-            restored = int(st.session_state.get("calib_restored_count", 0))
-            note = " (brought back from the saved calibration)" if restored == len(ordered) else ""
-            st.write(f"**{len(ordered)} landmark click(s)**{note} - tell the app which is which:")
-
-            labeled: list[tuple[dict, str]] = []
-            for index, point in enumerate(ordered):
-                point_col, label_col, drop_col = st.columns([1, 3, 1])
-                with point_col:
-                    # Pressing the frame brings that landmark up in the crop - its own frame, centered on the click, so
-                    # the marking can be checked against what was clicked without hunting for the frame again.
-                    st.button(
-                        f"frame {point['frame']}",
-                        key=f"goto_{point['pid']}",
-                        type="primary" if point["pid"] == st.session_state.get("calib_selected_pid") else "secondary",
-                        on_click=_goto_click,
-                        args=(point, (width, height)),
-                        help="Load this landmark's own frame into the magnified view, centered on where it was clicked.",
-                    )
-                with label_col:
-                    # The landmark is chosen at the click, in the popover that appears where it was made - so the
-                    # dropdown here is only for correcting a choice afterwards. It opens on the click's own tag;
-                    # an edit is persisted to the click by `_retag`, which is what makes the corrected label the
-                    # click's label everywhere (including the duplicate drop below).
-                    default = point.get("label") or names[0]
-                    widget_key = f"landmark_label_{point['pid']}"
-                    label = st.selectbox(
-                        f"Landmark {index + 1}",
-                        names,
-                        index=names.index(default) if default in names else 0,
-                        key=widget_key,
-                        label_visibility="collapsed",
-                        on_change=_retag,
-                        args=(point["pid"], widget_key),
-                    )
-                    # A saved click can carry a tag the current landmark table no longer offers (the landmark set
-                    # changed between versions). The dropdown silently falls back to the click-order suggestion, so
-                    # without this the click would be measured against a marking it was never clicked on - say so
-                    # instead of letting it through.
-                    if point.get("label") and point["label"] not in names:
-                        st.warning(
-                            f"Tagged `{point['label']}`, which is no longer a landmark. Re-tag it (or remove the "
-                            "click) before calibrating - as it stands the click would be measured against "
-                            f"`{label}`."
-                        )
-                with drop_col:
-                    st.button("Remove", key=f"drop_{point['pid']}", on_click=_drop_click, args=(point["pid"],))
-                labeled.append((point, label))
-                # Always describe the landmark that is actually selected: it is the moment the user picks a
-                # non-default landmark that they most need to check what it means.
-                st.caption(f"&nbsp;&nbsp;&nbsp;&nbsp;{help_table.get(label, '')}")
-
-            # What the *fit* uses is each click's dropdown value, and two dropdowns can still show the same
-            # landmark without the stored tags agreeing: an untagged click displays the list's first entry, and a
-            # click tagged with exactly that name on the same frame then matches it. Only one of the pair carries
-            # a tag, so the drop above cannot see the collision - warn here instead, naming what to re-tag. The
-            # fit proceeds either way: the residual table is the honest judge of what the clash costs.
-            display_duplicates = repeated_labels_within_a_frame((point["frame"], label) for point, label in labeled)
-
-            # A session with clicks on more than one moment is asking for the drift correction, and that only works if
-            # each moment carries enough clicks to identify its own correction. Say which frame currently registers the
-            # pose and which moments are too thin to anchor anything, rather than leaving it to the fit diagnostics.
-            frames_with_clicks = sorted({point["frame"] for point, _label in labeled})
-            if len(frames_with_clicks) > 1:
-                counts = {frame: sum(1 for point, _l in labeled if point["frame"] == frame) for frame in frames_with_clicks}
-                registered = min(frames_with_clicks, key=lambda frame: (-counts[frame], frame))
-                if counts[registered] >= MIN_REFERENCE_CLICKS:
-                    st.caption(
-                        f"Clicks on {len(frames_with_clicks)} moments. Frame {registered} carries the most "
-                        f"({counts[registered]}), so the camera pose is registered on it and the other moments pin the "
-                        "drift between them."
-                    )
-                else:
-                    st.caption(
-                        f"Clicks on {len(frames_with_clicks)} moments. No single moment carries "
-                        f"{MIN_REFERENCE_CLICKS} landmarks to register the pose on, so it is pooled from every click "
-                        "- registering on one moment is steadier."
-                    )
-                sparse = [frame for frame in frames_with_clicks if counts[frame] < MIN_CLICKS_PER_ANCHOR]
-                collinear = []
-                for frame in frames_with_clicks:
-                    points = [
-                        land_table[label]
-                        for point, label in labeled
-                        if point["frame"] == frame and label in land_table
+            # The re-anchoring shortcut. With a calibration saved, each landmark it used can be *placed* at where the
+            # fit projects it - through the corrected chain, so it already carries the drift measured so far - and
+            # dragged onto the real marking. The drag is the measurement (it says how far the fit has slid by this
+            # moment) and the label arrives attached, so a later moment gets anchored without hunting five markings
+            # from scratch. The run happens before the features are built, so the markers appear in this same render.
+            if calibration_for_view is not None:
+                used_labels = {
+                    click.get("label")
+                    for click in (st.session_state.get("calib_landmarks") or library.load_clicks(match_id))
+                    if click.get("label")
+                }
+                placeable = [name for name in land_table if name in used_labels]
+                if placeable and st.button(
+                    "Place the calibrated landmarks as markers",
+                    help="Puts each landmark from the saved calibration into the magnified view at the position the fit "
+                         "projects it to. Drag each marker onto the real marking - the drag commits the moment you let "
+                         "go, and it is what tells the fit how far it has slid by this frame.",
+                ):
+                    seed_q, seed_focal = calibration_for_view.corrected_frame(q[reference], float(focal[reference]), reference)
+                    placed = [
+                        spot
+                        for spot in projected_landmarks(calibration_for_view, placeable, land_table, seed_q, seed_focal)
+                        if inside_crop(spot["u"], spot["v"], box, scale, width)
                     ]
-                    if len(points) >= MIN_CLICKS_PER_ANCHOR:
-                        pitch_points = np.asarray(points, dtype=np.float64)
-                        if np.linalg.matrix_rank(pitch_points - pitch_points.mean(0), tol=0.5) < 2:
-                            collinear.append(frame)
-                weak = sorted(set(sparse) | set(collinear))
-                if weak:
-                    st.info(
-                        "Not enough spread to anchor the drift at frame(s) "
-                        + ", ".join(str(frame) for frame in weak)
-                        + f". A correction there has four unknowns: {MIN_CLICKS_PER_ANCHOR} landmarks spread "
-                        "across the pitch give it a check, while fewer - or several on one goal line - let it "
-                        "twist the projection away from the markings. Add a landmark off that line at those "
-                        "moments."
-                    )
+                    if placed:
+                        st.session_state["calib_seeded"] = [
+                            seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] != reference
+                        ] + [{"frame": reference, **spot} for spot in placed]
+                    else:
+                        st.warning(
+                            "None of the landmarks from the saved calibration fall inside the magnified view - zoom "
+                            "out or aim at one of them (click it on the whole frame), then press again."
+                        )
 
-            if len(labeled) < 4:
-                st.info(f"Click at least four landmarks - {4 - len(labeled)} to go.")
-        else:
-            st.info(
-                "No landmarks clicked yet. Aim with the whole-frame view, then click a landmark on the magnified "
-                "view and pick which one it is in the list that appears at the click."
+            seeds_here = [seed for seed in st.session_state.get("calib_seeded", []) if seed["frame"] == reference]
+            # Show this frame's existing clicks that fall inside the current crop, so they can be added to - plus any
+            # placed markers, which wait here (in frame coordinates, so a zoom keeps them on their landmark) until a
+            # click or a drag commits them.
+            features = points_in_crop(stored, reference, box, scale, width)
+            features += [marker_feature(seed["label"], seed["u"], seed["v"], box, scale, width) for seed in seeds_here]
+
+            st.caption(
+                "The magnified view is for clicking landmarks; the whole frame beside it is for aiming **and for "
+                "scrubbing**. **Scrub** to a frame where the markings are clear, then **click** a point on the whole "
+                "frame to load that frame and bring the point into the middle of the magnified view; **scroll** there to "
+                "zoom in or out, or use the +/- buttons. **Click a landmark on the magnified view** and pick which one it "
+                "is in the list that appears at the click - the click is committed the moment you pick. **Clear** removes "
+                "the clicks of the frame you are looking at, and leaves the rest alone."
+            )
+            landmark_clicker(
+                crop,
+                None,
+                features,
+                frame_points(stored, reference) + [(seed["u"], seed["v"]) for seed in seeds_here],
+                center,
+                zoom,
+                box,
+                (width, height),
+                key=component_key,
+                proxy_url=proxy_url,
+                frame_count=frame_count,
+                analysis_fps=float(segment.meta["fps"]),
+                initial_frame=reference,
+                marker_kinds=names,
+                mount_nonce=jump_nonce,
+                overlay=browser_overlay,
+                overlay_polylines=browser_polylines,
+                overview_encoded=overview_encoded,
             )
 
-    dropped_note = st.session_state.pop("calib_dropped_note", "")
-    if dropped_note:
-        st.info(dropped_note)
-    axis_note = st.session_state.pop("calib_axis_message", "")
-    if axis_note:
-        st.success(axis_note)
-    if display_duplicates:
-        st.warning(
-            "Two clicks are measured as the same landmark on one frame: " + ", ".join(display_duplicates)
-            + ". Tag each click with its own landmark - an untagged click displays the list's first entry."
-        )
-
-    # The calibration refits itself whenever the clicks change - a click, a re-label or a removal is a new
-    # measurement, and the fit is seconds, so there is nothing to wait for. The button stays for the two cases the
-    # automatic pass cannot see: a refit against a changed camera-motion source, and "just fit it again".
-    if len(labeled) >= 4:
-        signature = [(point["frame"], point["pid"], label) for point, label in labeled]
-        if st.session_state.get("calib_fit_signature") != signature:
-            st.session_state["calib_fit_signature"] = signature
-            calibration = fit_from_clicks(
-                library, match_id, segment, q, focal, labeled, land_table, length_m, width_m, source=chosen
-            )
-            if calibration is None:
-                st.session_state.pop("calib_fit_signature", None)  # let the next change retry
-                st.error(calibration_failure())
-            else:
-                st.toast(f"Calibration updated: RMS {calibration.rms_error_m:.2f} m", icon=":material/check_circle:")
-
-    button_col, clear_col = st.columns([2, 1])
-    with button_col:
-        if st.button(
-            "Calibrate from these landmarks",
-            type="primary",
-            disabled=len(labeled) < 4,
-            help="Refit the calibration from the clicks as they are labeled right now. The fit also runs "
-                 "automatically whenever the clicks change; this is here for a refit against a changed camera "
-                 "motion, or when you just want to run it again.",
-        ):
-            calibration = fit_from_clicks(
-                library, match_id, segment, q, focal, labeled, land_table, length_m, width_m, source=chosen
-            )
-            if calibration is None:
-                st.error(calibration_failure())
-            else:
-                st.success(fit_message(calibration, labeled))
-    with clear_col:
-        st.button("Clear all clicks", on_click=_clear_clicks)
-
-    # The tripod is a real, imperfect structure: its true pan axis is a little rolled/tilted relative to the
-    # gimbal's physical prior, and that error depends on heading. This is the explicit, slow action that fits it
-    # from the clicks and any cached line observations; the ordinary calibrate button stays seconds-fast.
-    axis_col, _axis_spacer = st.columns([2, 1])
-    with axis_col:
-        if st.button(
-            "Fit tripod axis (slow)",
-            disabled=len(labeled) < 4 or segment is None or not segment_has_log(segment),
-            help="Fit the camera's true pan axis (roll/tilt/yaw scale) to these clicks and any cached white-line "
-                 "observations, then refit the calibration through it. This removes a heading-dependent overlay "
-                 "shift that a time-based drift correction cannot. Takes minutes on a whole game; run the "
-                 "line-scan script first for the most stable fit.",
-        ):
-            fitted = fit_pan_axis_from_clicks(
-                library, match_id, segment, labeled, land_table, length_m, width_m, source=chosen
-            )
-            if fitted is None:
-                st.error(calibration_failure())
-            else:
-                st.rerun()
-
-    calibration = saved_calibration(library, match_id, expected_source=analysis_source)
-    if calibration is not None:
-        used = st.session_state.get("calib_landmarks") or library.load_clicks(match_id)
-        diagnosis = diagnose_fit(calibration)
-        # A calibration is fitted against one camera-motion source's reference frame. If the footage now has a
-        # gimbal log but the saved fit was built against the estimated chain (or vice versa), the pose it was fitted
-        # to is not the pose the projection will use - measured at 24 m of error at the median - so say so and ask
-        # for a refit rather than project through a stale pose.
-        if segment is not None and calibration.pose_source != segment_pose_source(segment):
-            st.warning(
-                f"This calibration was fitted against the {calibration.pose_source} camera motion, but this "
-                f"segment now uses the {segment_pose_source(segment)} motion. The two have different reference "
-                "frames, so the fit is stale - press **Calibrate from these landmarks** to refit it against "
-                "the current motion."
+        # The saved clicks and their labels: the one thing worth keeping behind a toggle, because the list is
+        # long once a match is calibrated and it is only needed when a click has to be checked or re-labeled.
+        # The calibrate button itself stays outside: it is the step's main action, and hiding it behind a toggle
+        # meant the page read as "nothing to do here" until the expander was opened.
+        stored = st.session_state.get("calib_points", [])
+        ordered = order_clicks(stored)
+        labeled: list[tuple[dict, str]] = []
+        display_duplicates: list[str] = []
+        if ordered:
+            clicked_frames = {int(point["frame"]) for point in ordered}
+            st.caption(
+                f"{len(ordered)} saved landmark click(s) on {len(clicked_frames)} frame(s). The magnified view draws "
+                "only the clicks on the frame it is showing; use a frame button in **Landmark clicks** to jump to "
+                "one, or scrub to that frame."
             )
 
-        def name_of(index: int) -> str:
-            """A click as the user knows it: its landmark, and the frame it came from."""
-            if index < len(used):
-                click = used[index]
-                return f"`{click.get('label', '?')}`" + (f" (frame {click['frame']})" if "frame" in click else "")
-            return f"click #{index + 1}"
+        # Callbacks run before the next run's body, so the list below is already rebuilt without the click. Doing the
+        # work inline instead would need a st.rerun() to redraw it, which is a second full run for one button. They are
+        # defined here, outside the expander, because the Clear button they serve sits outside it too.
+        def _drop_click(pid: int) -> None:
+            st.session_state["calib_points"] = [
+                p for p in st.session_state.get("calib_points", []) if p["pid"] != pid
+            ]
 
-        def _discard_calibration() -> None:
+        def _goto_click(point: dict, frame_size: tuple[int, int]) -> None:
+            """Show the frame a stored landmark was clicked on, centered on the click itself.
+
+            The click list is the way back to a landmark. After a dozen clicks on scattered frames, finding one again
+            by scrubbing is guesswork - and the point of going back is to check the click against the marking, which
+            needs the crop on its own frame and its own spot. The frame is re-read from the source, so what comes up
+            is exactly what was marked, not a nearby frame.
+
+            The jump nonce retires the component's key: the viewport then lands on the frame the way it does on first
+            mount (the same mechanism a click uses). Without it a jump to the frame already loaded would move the
+            center but leave the scrub bar where the user had left it - the whole-frame view would be somewhere else.
+            """
+            st.session_state["calib_reference"] = int(np.clip(point["frame"], 0, max(0, frame_count - 1)))
+            st.session_state["calib_center"] = point_center(point["u"], point["v"], frame_size)
+            st.session_state["calib_selected_pid"] = point["pid"]
+            st.session_state["calib_jump_nonce"] = int(st.session_state.get("calib_jump_nonce", 0)) + 1
+
+        def _clear_clicks() -> None:
+            st.session_state["calib_points"] = []
+            st.session_state["calib_landmarks"] = []
+            st.session_state["calib_seeded"] = []
+            st.session_state.pop("calib_fit_signature", None)
             library.clear_calibration(match_id)
             st.session_state.pop("calibration", None)
-            st.session_state["calib_landmarks"] = []
 
-        def _drop_outliers(indices: tuple[int, ...]) -> None:
-            """Remove the clicks the fit flags, matched through the click list the fit itself used.
+        def _retag(pid: int, widget_key: str) -> None:
+            """Keep the stored tag in step with the dropdown: an edit in the list is the click's new label.
 
-            The diagnosis indexes into the last fit's landmark list - the saved click list in order - so matching
-            on ``(frame, label)`` rather than an index into the live session clicks keeps the removal right even
-            after clicks were added on top of a stale calibration (a failed refit leaves the old residuals on
-            screen). The refit then runs by itself: the click set changed, so the fit signature changed.
+            The selectbox value is what the fit uses, but the *stored* tag is what the click carries when it is
+            re-committed (a drag re-sends the marker's label) and what the duplicate drop matches on - so a correcting
+            choice has to land in the stored click too, or the next drag would quietly revert it. The callback fires
+            only on a real edit, which is the signal that separates a deliberate choice from the list's fallback for
+            an untagged click - the render body cannot tell those apart.
             """
-            used_clicks = st.session_state.get("calib_landmarks") or library.load_clicks(match_id)
-            wanted = {
-                (int(used_clicks[i]["frame"]), str(used_clicks[i].get("label") or ""))
-                for i in indices
-                if i < len(used_clicks) and "frame" in used_clicks[i]
-            }
-            st.session_state["calib_points"] = [
-                point
-                for point in st.session_state.get("calib_points", [])
-                if (point.get("frame"), str(point.get("label") or "")) not in wanted
-            ]
-            st.session_state.pop("calib_fit_signature", None)
+            choice = st.session_state.get(widget_key, "")
+            if not choice:
+                return
+            points = st.session_state.get("calib_points", [])
+            for point in points:
+                if point["pid"] == pid:
+                    point["label"] = choice
+            st.session_state["calib_points"] = points
 
-        metric_col, discard_col = st.columns([2, 1])
-        with metric_col:
-            st.metric("Fit RMS error", f"{calibration.rms_error_m:.2f} m")
-        with discard_col:
-            st.write("")
-            st.button(
-                "Discard this calibration",
-                help="Forget the saved fit and start the clicks again.",
-                on_click=_discard_calibration,
-            )
+        with st.expander("Landmark clicks", expanded=False):
+            if ordered:
+                restored = int(st.session_state.get("calib_restored_count", 0))
+                note = " (brought back from the saved calibration)" if restored == len(ordered) else ""
+                st.write(f"**{len(ordered)} landmark click(s)**{note} - tell the app which is which:")
 
-        if diagnosis.reason:
-            st.error(f"**This fit is not usable.** The solver {diagnosis.reason}.")
-        if diagnosis.too_few_agreeing:
-            worst = ", ".join(name_of(i) for i in diagnosis.disagreeing) or "most of the clicks"
-            st.error(
-                f"**No pitch fits these clicks.** Only {len(diagnosis.agreeing)} of {len(calibration.residuals_m)} "
-                f"agree with each other (within {diagnosis.tolerance_m:.1f} m). The ones that do not are {worst}. "
-                "That is not click noise - it means at least one click is on the wrong thing, or two landmarks from "
-                "different pitches have been mixed up. Check whether every click is on the *same* pitch: a venue "
-                "with several goals in view makes it easy to click a corner or goal that belongs to the next pitch "
-                "along, and nothing in the fit can tell you that except this."
-            )
-        elif diagnosis.disagreeing:
-            odd = ", ".join(name_of(i) for i in diagnosis.disagreeing)
-            st.warning(
-                f"Fit is workable, but these clicks do not agree with the rest: {odd}. Re-click them, or drop "
-                "them below and refit."
-            )
-        elif not diagnosis.reason:
-            st.success("Good fit: every click agrees with the rest.")
-        scale_note = format_scale_note(calibration)
-        if scale_note:
-            st.info(f"One thing to check: {scale_note}")
+                labeled: list[tuple[dict, str]] = []
+                for index, point in enumerate(ordered):
+                    point_col, label_col, drop_col = st.columns([1, 3, 1])
+                    with point_col:
+                        # Pressing the frame brings that landmark up in the crop - its own frame, centered on the click, so
+                        # the marking can be checked against what was clicked without hunting for the frame again.
+                        st.button(
+                            f"frame {point['frame']}",
+                            key=f"goto_{point['pid']}",
+                            type="primary" if point["pid"] == st.session_state.get("calib_selected_pid") else "secondary",
+                            on_click=_goto_click,
+                            args=(point, (width, height)),
+                            help="Load this landmark's own frame into the magnified view, centered on where it was clicked.",
+                        )
+                    with label_col:
+                        # The landmark is chosen at the click, in the popover that appears where it was made - so the
+                        # dropdown here is only for correcting a choice afterwards. It opens on the click's own tag;
+                        # an edit is persisted to the click by `_retag`, which is what makes the corrected label the
+                        # click's label everywhere (including the duplicate drop below).
+                        default = point.get("label") or names[0]
+                        widget_key = f"landmark_label_{point['pid']}"
+                        label = st.selectbox(
+                            f"Landmark {index + 1}",
+                            names,
+                            index=names.index(default) if default in names else 0,
+                            key=widget_key,
+                            label_visibility="collapsed",
+                            on_change=_retag,
+                            args=(point["pid"], widget_key),
+                        )
+                        # A saved click can carry a tag the current landmark table no longer offers (the landmark set
+                        # changed between versions). The dropdown silently falls back to the click-order suggestion, so
+                        # without this the click would be measured against a marking it was never clicked on - say so
+                        # instead of letting it through.
+                        if point.get("label") and point["label"] not in names:
+                            st.warning(
+                                f"Tagged `{point['label']}`, which is no longer a landmark. Re-tag it (or remove the "
+                                "click) before calibrating - as it stands the click would be measured against "
+                                f"`{label}`."
+                            )
+                    with drop_col:
+                        st.button("Remove", key=f"drop_{point['pid']}", on_click=_drop_click, args=(point["pid"],))
+                    labeled.append((point, label))
+                    # Always describe the landmark that is actually selected: it is the moment the user picks a
+                    # non-default landmark that they most need to check what it means.
+                    st.caption(f"&nbsp;&nbsp;&nbsp;&nbsp;{help_table.get(label, '')}")
 
-        x, y, z = (float(v) for v in calibration.position)
-        st.caption(
-            f"Camera at ({x:.0f}, {y:.0f}) m, {z:.2f} m high, lens scale {calibration.focal_scale:.2f}x."
-        )
-        if calibration.drift is not None and segment is not None and len(segment.time) > 1:
-            anchors = calibration.drift.frames
-            first, last = min(anchors), max(anchors)
-            times = np.asarray(segment.time, dtype=np.float64)
-            if last >= times.size:
-                # The anchors are analysis-frame indices of the segment they were clicked on. A calibration saved
-                # against another window (a different segment of the same video, say) cannot describe this one, and
-                # indexing this segment's clock with its frames is how the page used to crash here.
-                st.warning(
-                    f"This match's calibration carries drift anchors up to frame {last}, but the analyzed window "
-                    f"holds {times.size} frames - it was solved on a different segment. Re-click the landmarks on "
-                    "this one (Step 2) to fit a correction that covers it."
-                )
+                # What the *fit* uses is each click's dropdown value, and two dropdowns can still show the same
+                # landmark without the stored tags agreeing: an untagged click displays the list's first entry, and a
+                # click tagged with exactly that name on the same frame then matches it. Only one of the pair carries
+                # a tag, so the drop above cannot see the collision - warn here instead, naming what to re-tag. The
+                # fit proceeds either way: the residual table is the honest judge of what the clash costs.
+                display_duplicates = repeated_labels_within_a_frame((point["frame"], label) for point, label in labeled)
+
+                # A session with clicks on more than one moment is asking for the drift correction, and that only works if
+                # each moment carries enough clicks to identify its own correction. Say which frame currently registers the
+                # pose and which moments are too thin to anchor anything, rather than leaving it to the fit diagnostics.
+                frames_with_clicks = sorted({point["frame"] for point, _label in labeled})
+                if len(frames_with_clicks) > 1:
+                    counts = {frame: sum(1 for point, _l in labeled if point["frame"] == frame) for frame in frames_with_clicks}
+                    registered = min(frames_with_clicks, key=lambda frame: (-counts[frame], frame))
+                    if counts[registered] >= MIN_REFERENCE_CLICKS:
+                        st.caption(
+                            f"Clicks on {len(frames_with_clicks)} moments. Frame {registered} carries the most "
+                            f"({counts[registered]}), so the camera pose is registered on it and the other moments pin the "
+                            "drift between them."
+                        )
+                    else:
+                        st.caption(
+                            f"Clicks on {len(frames_with_clicks)} moments. No single moment carries "
+                            f"{MIN_REFERENCE_CLICKS} landmarks to register the pose on, so it is pooled from every click "
+                            "- registering on one moment is steadier."
+                        )
+                    sparse = [frame for frame in frames_with_clicks if counts[frame] < MIN_CLICKS_PER_ANCHOR]
+                    collinear = []
+                    for frame in frames_with_clicks:
+                        points = [
+                            land_table[label]
+                            for point, label in labeled
+                            if point["frame"] == frame and label in land_table
+                        ]
+                        if len(points) >= MIN_CLICKS_PER_ANCHOR:
+                            pitch_points = np.asarray(points, dtype=np.float64)
+                            if np.linalg.matrix_rank(pitch_points - pitch_points.mean(0), tol=0.5) < 2:
+                                collinear.append(frame)
+                    weak = sorted(set(sparse) | set(collinear))
+                    if weak:
+                        st.info(
+                            "Not enough spread to anchor the drift at frame(s) "
+                            + ", ".join(str(frame) for frame in weak)
+                            + f". A correction there has four unknowns: {MIN_CLICKS_PER_ANCHOR} landmarks spread "
+                            "across the pitch give it a check, while fewer - or several on one goal line - let it "
+                            "twist the projection away from the markings. Add a landmark off that line at those "
+                            "moments."
+                        )
+
+                if len(labeled) < 4:
+                    st.info(f"Click at least four landmarks - {4 - len(labeled)} to go.")
             else:
-                analyzed_s = float(times[-1] - times[0])
-                covered_s = float(times[last] - times[first])
-                line = (
-                    f"**Drift correction** is fitted: the chain is re-anchored at the {len(anchors)} clicked "
-                    f"frame(s), from {_clock(times[first])} to {_clock(times[last])} of the analyzed window "
-                    f"({_clock(covered_s)} of {_clock(analyzed_s)})."
+                st.info(
+                    "No landmarks clicked yet. Aim with the whole-frame view, then click a landmark on the magnified "
+                    "view and pick which one it is in the list that appears at the click."
                 )
-                if covered_s < 0.6 * analyzed_s:
-                    line += (
-                        " Between anchors it is interpolated, but outside them it is held flat - so the projection "
-                        "can still slide away from the markings in the parts of the video with no clicks. Clicking "
-                        "the same landmarks again later in the video (any frame works) pins it there too - **Place "
-                        "the calibrated landmarks as markers** above does the clicking for you, and you nudge the "
-                        "markers onto the markings instead."
-                    )
-                st.caption(line)
-        st.dataframe(
-            pd.DataFrame(
-                {
-                    "click": [f"#{i + 1}" for i in range(len(calibration.residuals_m))],
-                    "landmark": [used[i]["label"] if i < len(used) else "?" for i in range(len(calibration.residuals_m))],
-                    "frame": [used[i]["frame"] if i < len(used) else "?" for i in range(len(calibration.residuals_m))],
-                    "error (m)": [round(r, 2) for r in calibration.residuals_m],
-                    "used in fit": [
-                        "no (outlier)" if i in calibration.excluded else "yes"
-                        for i in range(len(calibration.residuals_m))
-                    ],
-                }
-            ),
-            hide_index=True,
-            width="stretch",
-        )
-        if calibration.excluded:
+
+        dropped_note = st.session_state.pop("calib_dropped_note", "")
+        if dropped_note:
+            st.info(dropped_note)
+        axis_note = st.session_state.pop("calib_axis_message", "")
+        if axis_note:
+            st.success(axis_note)
+        if display_duplicates:
             st.warning(
-                "Dropped as outliers: "
-                + ", ".join(f"#{i + 1}" for i in calibration.excluded)
-                + " - those clicks look wrong; check them on the frame."
+                "Two clicks are measured as the same landmark on one frame: " + ", ".join(display_duplicates)
+                + ". Tag each click with its own landmark - an untagged click displays the list's first entry."
             )
-        outliers = sorted(set(calibration.excluded) | set(diagnosis.disagreeing))
-        if outliers:
-            st.button(
-                f"Drop {len(outliers)} outlier click(s) and refit",
-                on_click=_drop_outliers,
-                args=(tuple(outliers),),
-                help="Remove the clicks this fit flags - the ones the solver dropped and the ones the diagnosis "
-                     "says disagree with the rest - then refit from what is left. The cleared clicks leave the "
-                     "map, so re-click anything that was actually right.",
+
+        # The calibration refits itself whenever the clicks change - a click, a re-label or a removal is a new
+        # measurement, and the fit is seconds, so there is nothing to wait for. The button stays for the two cases the
+        # automatic pass cannot see: a refit against a changed camera-motion source, and "just fit it again".
+        if len(labeled) >= 4:
+            signature = [(point["frame"], point["pid"], label) for point, label in labeled]
+            if st.session_state.get("calib_fit_signature") != signature:
+                st.session_state["calib_fit_signature"] = signature
+                calibration = fit_from_clicks(
+                    library, match_id, segment, q, focal, labeled, land_table, length_m, width_m, source=chosen
+                )
+                if calibration is None:
+                    st.session_state.pop("calib_fit_signature", None)  # let the next change retry
+                    st.error(calibration_failure())
+                else:
+                    st.toast(f"Calibration updated: RMS {calibration.rms_error_m:.2f} m", icon=":material/check_circle:")
+
+        button_col, clear_col = st.columns([2, 1])
+        with button_col:
+            if st.button(
+                "Calibrate from these landmarks",
+                type="primary",
+                disabled=len(labeled) < 4,
+                help="Refit the calibration from the clicks as they are labeled right now. The fit also runs "
+                     "automatically whenever the clicks change; this is here for a refit against a changed camera "
+                     "motion, or when you just want to run it again.",
+            ):
+                calibration = fit_from_clicks(
+                    library, match_id, segment, q, focal, labeled, land_table, length_m, width_m, source=chosen
+                )
+                if calibration is None:
+                    st.error(calibration_failure())
+                else:
+                    st.success(fit_message(calibration, labeled))
+        with clear_col:
+            st.button("Clear all clicks", on_click=_clear_clicks)
+
+        # The tripod is a real, imperfect structure: its true pan axis is a little rolled/tilted relative to the
+        # gimbal's physical prior, and that error depends on heading. This fits it jointly from the clicks and any
+        # cached line observations.
+        axis_col, _axis_spacer = st.columns([2, 1])
+        with axis_col:
+            if st.button(
+                "Fit tripod axis",
+                disabled=len(labeled) < 4 or segment is None or not segment_has_log(segment),
+                help="Fit the camera's true pan axis (roll/tilt/yaw scale) jointly with the camera pose from these "
+                     "clicks and any cached white-line observations, then refit the calibration through it. This "
+                     "removes a heading-dependent overlay shift that a time-based drift correction cannot.",
+            ):
+                fitted = fit_pan_axis_from_clicks(
+                    library, match_id, segment, labeled, land_table, length_m, width_m, source=chosen
+                )
+                if fitted is None:
+                    st.error(calibration_failure())
+                else:
+                    st.rerun(scope="app")
+
+        calibration = saved_calibration(library, match_id, expected_source=analysis_source)
+        if calibration is not None:
+            used = st.session_state.get("calib_landmarks") or library.load_clicks(match_id)
+            diagnosis = diagnose_fit(calibration)
+            # A calibration is fitted against one camera-motion source's reference frame. If the footage now has a
+            # gimbal log but the saved fit was built against the estimated chain (or vice versa), the pose it was fitted
+            # to is not the pose the projection will use - measured at 24 m of error at the median - so say so and ask
+            # for a refit rather than project through a stale pose.
+            if segment is not None and calibration.pose_source != segment_pose_source(segment):
+                st.warning(
+                    f"This calibration was fitted against the {calibration.pose_source} camera motion, but this "
+                    f"segment now uses the {segment_pose_source(segment)} motion. The two have different reference "
+                    "frames, so the fit is stale - press **Calibrate from these landmarks** to refit it against "
+                    "the current motion."
+                )
+
+            def name_of(index: int) -> str:
+                """A click as the user knows it: its landmark, and the frame it came from."""
+                if index < len(used):
+                    click = used[index]
+                    return f"`{click.get('label', '?')}`" + (f" (frame {click['frame']})" if "frame" in click else "")
+                return f"click #{index + 1}"
+
+            def _discard_calibration() -> None:
+                library.clear_calibration(match_id)
+                st.session_state.pop("calibration", None)
+                st.session_state["calib_landmarks"] = []
+
+            def _drop_outliers(indices: tuple[int, ...]) -> None:
+                """Remove the clicks the fit flags, matched through the click list the fit itself used.
+
+                The diagnosis indexes into the last fit's landmark list - the saved click list in order - so matching
+                on ``(frame, label)`` rather than an index into the live session clicks keeps the removal right even
+                after clicks were added on top of a stale calibration (a failed refit leaves the old residuals on
+                screen). The refit then runs by itself: the click set changed, so the fit signature changed.
+                """
+                used_clicks = st.session_state.get("calib_landmarks") or library.load_clicks(match_id)
+                wanted = {
+                    (int(used_clicks[i]["frame"]), str(used_clicks[i].get("label") or ""))
+                    for i in indices
+                    if i < len(used_clicks) and "frame" in used_clicks[i]
+                }
+                st.session_state["calib_points"] = [
+                    point
+                    for point in st.session_state.get("calib_points", [])
+                    if (point.get("frame"), str(point.get("label") or "")) not in wanted
+                ]
+                st.session_state.pop("calib_fit_signature", None)
+
+            metric_col, discard_col = st.columns([2, 1])
+            with metric_col:
+                st.metric("Fit RMS error", f"{calibration.rms_error_m:.2f} m")
+            with discard_col:
+                st.write("")
+                st.button(
+                    "Discard this calibration",
+                    help="Forget the saved fit and start the clicks again.",
+                    on_click=_discard_calibration,
+                )
+
+            if diagnosis.reason:
+                st.error(f"**This fit is not usable.** The solver {diagnosis.reason}.")
+            if diagnosis.too_few_agreeing:
+                worst = ", ".join(name_of(i) for i in diagnosis.disagreeing) or "most of the clicks"
+                st.error(
+                    f"**No pitch fits these clicks.** Only {len(diagnosis.agreeing)} of {len(calibration.residuals_m)} "
+                    f"agree with each other (within {diagnosis.tolerance_m:.1f} m). The ones that do not are {worst}. "
+                    "That is not click noise - it means at least one click is on the wrong thing, or two landmarks from "
+                    "different pitches have been mixed up. Check whether every click is on the *same* pitch: a venue "
+                    "with several goals in view makes it easy to click a corner or goal that belongs to the next pitch "
+                    "along, and nothing in the fit can tell you that except this."
+                )
+            elif diagnosis.disagreeing:
+                odd = ", ".join(name_of(i) for i in diagnosis.disagreeing)
+                st.warning(
+                    f"Fit is workable, but these clicks do not agree with the rest: {odd}. Re-click them, or drop "
+                    "them below and refit."
+                )
+            elif not diagnosis.reason:
+                st.success("Good fit: every click agrees with the rest.")
+            scale_note = format_scale_note(calibration)
+            if scale_note:
+                st.info(f"One thing to check: {scale_note}")
+
+            x, y, z = (float(v) for v in calibration.position)
+            st.caption(
+                f"Camera at ({x:.0f}, {y:.0f}) m, {z:.2f} m high, lens scale {calibration.focal_scale:.2f}x."
             )
+            if calibration.drift is not None and segment is not None and len(segment.time) > 1:
+                anchors = calibration.drift.frames
+                first, last = min(anchors), max(anchors)
+                times = np.asarray(segment.time, dtype=np.float64)
+                if last >= times.size:
+                    # The anchors are analysis-frame indices of the segment they were clicked on. A calibration saved
+                    # against another window (a different segment of the same video, say) cannot describe this one, and
+                    # indexing this segment's clock with its frames is how the page used to crash here.
+                    st.warning(
+                        f"This match's calibration carries drift anchors up to frame {last}, but the analyzed window "
+                        f"holds {times.size} frames - it was solved on a different segment. Re-click the landmarks on "
+                        "this one (Step 2) to fit a correction that covers it."
+                    )
+                else:
+                    analyzed_s = float(times[-1] - times[0])
+                    covered_s = float(times[last] - times[first])
+                    line = (
+                        f"**Drift correction** is fitted: the chain is re-anchored at the {len(anchors)} clicked "
+                        f"frame(s), from {_clock(times[first])} to {_clock(times[last])} of the analyzed window "
+                        f"({_clock(covered_s)} of {_clock(analyzed_s)})."
+                    )
+                    if covered_s < 0.6 * analyzed_s:
+                        line += (
+                            " Between anchors it is interpolated, but outside them it is held flat - so the projection "
+                            "can still slide away from the markings in the parts of the video with no clicks. Clicking "
+                            "the same landmarks again later in the video (any frame works) pins it there too - **Place "
+                            "the calibrated landmarks as markers** above does the clicking for you, and you nudge the "
+                            "markers onto the markings instead."
+                        )
+                    st.caption(line)
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "click": [f"#{i + 1}" for i in range(len(calibration.residuals_m))],
+                        "landmark": [used[i]["label"] if i < len(used) else "?" for i in range(len(calibration.residuals_m))],
+                        "frame": [used[i]["frame"] if i < len(used) else "?" for i in range(len(calibration.residuals_m))],
+                        "error (m)": [round(r, 2) for r in calibration.residuals_m],
+                        "used in fit": [
+                            "no (outlier)" if i in calibration.excluded else "yes"
+                            for i in range(len(calibration.residuals_m))
+                        ],
+                    }
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            if calibration.excluded:
+                st.warning(
+                    "Dropped as outliers: "
+                    + ", ".join(f"#{i + 1}" for i in calibration.excluded)
+                    + " - those clicks look wrong; check them on the frame."
+                )
+            outliers = sorted(set(calibration.excluded) | set(diagnosis.disagreeing))
+            if outliers:
+                st.button(
+                    f"Drop {len(outliers)} outlier click(s) and refit",
+                    on_click=_drop_outliers,
+                    args=(tuple(outliers),),
+                    help="Remove the clicks this fit flags - the ones the solver dropped and the ones the diagnosis "
+                         "says disagree with the rest - then refit from what is left. The cleared clicks leave the "
+                         "map, so re-click anything that was actually right.",
+                )
+
+    _step2_calibration_panel()
+
 
 # --------------------------------------------------------------------------------------------------------------
 # Step 3 - report

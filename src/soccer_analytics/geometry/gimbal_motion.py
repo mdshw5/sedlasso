@@ -40,6 +40,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from scipy.optimize import least_squares
+
 from soccer_analytics.geometry.gimbal_log import GimbalFrame, GimbalLog, load_gimbal_log
 
 # The yaw scale is fitted over windows this many analysis frames long. Longer is better: a window's ratio of chain
@@ -75,6 +77,7 @@ PAN_FIT_TRIM = 0.15
 # scale to a visibly over-rotated overlay - so the scale stays regularized toward the chain-derived prior. Roll and
 # tilt remain free to follow the ground control.
 PAN_FIT_SCALE_PRIOR = 100.0  # meters of objective per unit of squared scale delta
+PAN_FIT_ANGLE_PRIOR = 0.25  # gentle roll/tilt residual weight (meters per degree) for sparse click sets
 # Line observations can number in the thousands; the axis is a three-parameter model, so a spread sample carries
 # the same information at a fraction of the solve cost.
 PAN_FIT_MAX_LINES = 40
@@ -363,23 +366,32 @@ def fit_pan_axis(
     clicks at one heading fit and clicks at another are rejected as outliers. The same is true of the yaw scale:
     a five-percent error is invisible near the middle of the pan and meters at its ends.
 
-    This searches a bounded roll/tilt/scale neighborhood around ``model``, minimizing a trimmed calibration
-    residual over both the user's clicks and any line observations supplied. Only the camera's *pointing* model
-    changes; the base pose and focal scale are refitted by the caller with the returned model. Trimming means a
-    handful of mislabeled clicks or a misdetected line cannot drag the axis somewhere unphysical, while the
-    surviving landmarks still constrain it.
+    This jointly solves camera position, base orientation, focal scale, and the bounded ``(roll, tilt, yaw scale)``
+    refinement with a robust ``least_squares`` fit over both the user's clicks and any line observations supplied.
+    Only the camera's *pointing* model is returned; the caller refits the full calibration (with drift correction)
+    through it. A gentle prior keeps the yaw scale near the chain-derived estimate and prevents sparse click sets
+    from running roll/tilt to the search boundary.
 
-    Returns the original model (with its cost) when there is too little ground control or the solver cannot place
-    a camera through it. The search is deliberately small and deterministic - this runs on a saved calibration,
-    not per frame - and never replaces the physical prior with a free 3-DOF camera.
+    Returns the original model (with ``nan`` RMS) when there is too little ground control or the solver cannot
+    place a camera through it.
     """
     if len(landmarks) < 6:
         return PanAxisFit(model, float("nan"), 0)
 
+    from soccer_analytics.geometry.pitch_calibration import (  # noqa: PLC0415 - avoids an import cycle
+        FOCAL_SCALE_RANGE,
+        HEIGHT_RANGE,
+        _perpendicular_error_meters,
+        _project_pitch_point,
+        calibrate,
+        intersect_ground,
+        pixel_rays,
+    )
+
     sample = _pan_fit_sample(landmarks, max_lines=max_lines)
     sample_frames = sorted({int(lm.frame) for lm in sample})
     # Resolve the held yaw at each landmark frame once (same gap-hold rule as log_orientation), avoiding 60k+
-    # wasted Rodrigues calls per candidate evaluation on a full-match segment.
+    # wasted Rodrigues calls per evaluation on a full-match segment.
     finite = np.flatnonzero(np.isfinite(yaw))
     frame_yaws: dict[int, float] = {}
     for frame in sample_frames:
@@ -389,21 +401,100 @@ def fit_pan_axis(
             pos = int(np.searchsorted(finite, frame, side="right")) - 1
             if pos >= 0:
                 frame_yaws[frame] = float(yaw[finite[pos]])
-    cache: dict[tuple[float, float, float], float] = {}
-    evaluations = 0
-    budget = 90.0
 
-    def report() -> None:
-        if on_progress is not None:
-            on_progress(min(0.99, evaluations / budget))
+    base_axis = model.axis / np.linalg.norm(model.axis)
+    init_chain = {
+        frame: (
+            cv2.Rodrigues(np.radians(model.scale * (frame_yaws[frame] - model.yaw0)) * base_axis)[0]
+            if frame in frame_yaws
+            else np.eye(3),
+            float(focal[frame]),
+        )
+        for frame in sample_frames
+    }
+    try:
+        base_cal = calibrate(
+            sample,
+            init_chain,
+            aspect,
+            correct_drift=False,
+            reject_outliers=False,
+            robust=True,
+            fixed_height_m=fixed_height_m,
+            pose_source="log",
+        )
+    except Exception:  # noqa: BLE001 - a ground-control set that cannot place a camera is not a usable fit
+        return PanAxisFit(model, float("nan"), 1)
 
-    def cost(roll: float, tilt: float, scale_delta: float) -> float:
-        nonlocal evaluations
-        key = (round(roll, 5), round(tilt, 5), round(scale_delta, 6))
-        if key in cache:
-            return cache[key]
-        evaluations += 1
-        candidate = model.with_angles(roll, tilt, scale_delta)
+    if on_progress is not None:
+        on_progress(0.25)
+
+    rvec0 = cv2.Rodrigues(base_cal.base_rotation)[0].ravel()
+    xs = np.array([lm.pitch_x for lm in sample], dtype=np.float64)
+    ys = np.array([lm.pitch_y for lm in sample], dtype=np.float64)
+    x_pad = max(30.0, float(xs.max() - xs.min()) * 0.5)
+    y_pad = max(30.0, float(ys.max() - ys.min()) * 0.5)
+    z0 = float(fixed_height_m) if fixed_height_m is not None else float(base_cal.position[2])
+    z_lo = z0 - 1e-6 if fixed_height_m is not None else float(HEIGHT_RANGE[0])
+    z_hi = z0 + 1e-6 if fixed_height_m is not None else float(HEIGHT_RANGE[1])
+
+    # Unknowns: (x, y, z, rx, ry, rz, focal_scale, roll_deg, tilt_deg, scale_delta).
+    lb = np.array(
+        [
+            float(xs.min()) - x_pad,
+            float(ys.min()) - y_pad,
+            z_lo,
+            -2.0 * np.pi,
+            -2.0 * np.pi,
+            -2.0 * np.pi,
+            float(FOCAL_SCALE_RANGE[0]),
+            -PAN_FIT_ROLL_DEG,
+            -PAN_FIT_TILT_DEG,
+            -PAN_FIT_SCALE,
+        ],
+        dtype=np.float64,
+    )
+    ub = np.array(
+        [
+            float(xs.max()) + x_pad,
+            float(ys.max()) + y_pad,
+            z_hi,
+            2.0 * np.pi,
+            2.0 * np.pi,
+            2.0 * np.pi,
+            float(FOCAL_SCALE_RANGE[1]),
+            PAN_FIT_ROLL_DEG,
+            PAN_FIT_TILT_DEG,
+            PAN_FIT_SCALE,
+        ],
+        dtype=np.float64,
+    )
+    p0 = np.clip(
+        np.array(
+            [
+                float(base_cal.position[0]),
+                float(base_cal.position[1]),
+                z0,
+                float(rvec0[0]),
+                float(rvec0[1]),
+                float(rvec0[2]),
+                float(base_cal.focal_scale),
+                0.0,
+                0.0,
+                0.0,
+            ],
+            dtype=np.float64,
+        ),
+        lb + 1e-9,
+        ub - 1e-9,
+    )
+    scale_weight = float(np.sqrt(PAN_FIT_SCALE_PRIOR))
+
+    def landmark_errors(params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        pos = params[:3]
+        base_rot = cv2.Rodrigues(params[3:6])[0]
+        fscale = float(params[6])
+        candidate = model.with_angles(float(params[7]), float(params[8]), float(params[9]))
         axis = candidate.axis / np.linalg.norm(candidate.axis)
         rot_by_frame = {
             frame: (
@@ -413,69 +504,64 @@ def fit_pan_axis(
             )
             for frame in sample_frames
         }
-        chain = {lm.frame: (rot_by_frame[int(lm.frame)], float(focal[lm.frame])) for lm in sample}
-        try:
-            from soccer_analytics.geometry.pitch_calibration import calibrate  # noqa: PLC0415 - avoids an import cycle
+        resid_out: list[float] = []
+        mags: list[float] = []
+        for lm in sample:
+            q_i = rot_by_frame[int(lm.frame)]
+            f_i = float(focal[lm.frame])
+            if lm.direction is not None:
+                uv, in_front = _project_pitch_point(
+                    (lm.pitch_x, lm.pitch_y), pos, base_rot, q_i, f_i, fscale, aspect
+                )
+                err = (
+                    50.0
+                    if not in_front
+                    else _perpendicular_error_meters(
+                        uv, (lm.u, lm.v), lm.direction, (lm.pitch_x, lm.pitch_y), pos, f_i * fscale
+                    )
+                )
+                resid_out.append(err)
+                mags.append(abs(err))
+            else:
+                ray = pixel_rays(np.array([[lm.u, lm.v]]), q_i, f_i, aspect, base_rot, fscale)
+                hit, valid = intersect_ground(pos, ray)
+                if not valid[0]:
+                    resid_out.extend((50.0, 50.0))
+                    mags.append(50.0)
+                else:
+                    dx = float(hit[0, 0] - lm.pitch_x)
+                    dy = float(hit[0, 1] - lm.pitch_y)
+                    resid_out.extend((dx, dy))
+                    mags.append(float(np.hypot(dx, dy)))
+        return np.asarray(resid_out, dtype=np.float64), np.asarray(mags, dtype=np.float64)
 
-            calibration = calibrate(
-                sample,
-                chain,
-                aspect,
-                correct_drift=False,
-                reject_outliers=False,
-                robust=True,
-                fixed_height_m=fixed_height_m,
-                pose_source="log",
-            )
-        except Exception:  # noqa: BLE001 - a candidate that cannot place a camera is simply not an improvement
-            cache[key] = float("inf")
-            report()
-            return float("inf")
-        errors = np.asarray(calibration.residuals_m, dtype=np.float64)
-        keep = max(4, int(round(len(errors) * (1.0 - PAN_FIT_TRIM))))
-        value = float(np.sqrt(np.mean(np.sort(errors)[:keep] ** 2)))
-        cache[key] = value
-        report()
-        return value
+    def residuals(params: np.ndarray) -> np.ndarray:
+        lm_res, _ = landmark_errors(params)
+        priors = np.array(
+            [
+                scale_weight * float(params[9]),
+                PAN_FIT_ANGLE_PRIOR * float(params[7]),
+                PAN_FIT_ANGLE_PRIOR * float(params[8]),
+            ],
+            dtype=np.float64,
+        )
+        return np.concatenate([lm_res, priors])
 
-    def score(roll: float, tilt: float, scale_delta: float) -> tuple[float, float]:
-        rms = cost(roll, tilt, scale_delta)
-        if not np.isfinite(rms):
-            return float("inf"), rms
-        return rms + PAN_FIT_SCALE_PRIOR * float(scale_delta) ** 2, rms
-
-    best_score, best_rms = score(0.0, 0.0, 0.0)
-    if not np.isfinite(best_score):
-        return PanAxisFit(model, float("nan"), evaluations)
-    best = (0.0, 0.0, 0.0)  # roll, tilt, scale delta
-
-    # Coordinate descent with a couple of diagonal moves: tilt and scale are correlated (both trade far-side
-    # height against near-side width), so axis-aligned steps alone can crawl along the valley instead of down it.
-    for step in (2.0, 1.0, 0.5, 0.25):
-        step_scale = step / 100.0
-        for _ in range(8):
-            r0, t0, s0 = best
-            neighbours = [
-                (r0 + step, t0, s0),
-                (r0 - step, t0, s0),
-                (r0, t0 + step, s0),
-                (r0, t0 - step, s0),
-                (r0, t0, s0 + step_scale),
-                (r0, t0, s0 - step_scale),
-                (r0 + step, t0 + step, s0 + step_scale),
-                (r0 - step, t0 - step, s0 - step_scale),
-            ]
-            improved = False
-            for roll, tilt, delta in neighbours:
-                if abs(roll) > PAN_FIT_ROLL_DEG or abs(tilt) > PAN_FIT_TILT_DEG or abs(delta) > PAN_FIT_SCALE:
-                    continue
-                value, rms = score(roll, tilt, delta)
-                if value < best_score - 1e-6:
-                    best_score, best_rms, best = value, rms, (roll, tilt, delta)
-                    improved = True
-            if not improved:
-                break
-    return PanAxisFit(model.with_angles(*best), best_rms, evaluations)
+    result = least_squares(
+        residuals,
+        p0,
+        bounds=(lb, ub),
+        loss="soft_l1",
+        f_scale=2.0,
+        max_nfev=200,
+    )
+    if on_progress is not None:
+        on_progress(0.99)
+    _, errs = landmark_errors(result.x)
+    keep = max(4, int(round(len(errs) * (1.0 - PAN_FIT_TRIM))))
+    trimmed_rms = float(np.sqrt(np.mean(np.sort(errs)[:keep] ** 2)))
+    fitted_model = model.with_angles(float(result.x[7]), float(result.x[8]), float(result.x[9]))
+    return PanAxisFit(fitted_model, trimmed_rms, int(result.nfev))
 
 
 def _pan_fit_sample(landmarks, *, max_lines: int) -> list:

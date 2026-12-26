@@ -504,3 +504,45 @@ def test_log_focal_track_uses_zoom_factor_and_falls_back_cleanly() -> None:
     assert _log_focal_track(flow, None, 0.82) is flow
     assert _log_focal_track(flow, np.array([1.0, 1.4]), 0.82) is flow
     assert _log_focal_track(flow, np.array([0.0, 1.0, 1.4, 1.4]), 0.82) is flow
+
+
+def test_fit_pan_axis_recovers_perturbed_axis_and_scale() -> None:
+    from soccer_analytics.geometry.gimbal_motion import fit_pan_axis
+    from soccer_analytics.geometry.pitch_calibration import Landmark, PitchCalibration, pitch_to_pixels
+
+    prior_axis = np.array([0.0, np.sin(np.radians(78.0)), np.cos(np.radians(78.0))])
+    prior = PanModel(axis=prior_axis, scale=1.0, yaw0=0.0, rms_deg=0.0, samples=100)
+    truth = prior.with_angles(roll_deg=2.5, tilt_deg=-2.0, scale_delta=0.04)
+
+    yaw = np.linspace(-40.0, 40.0, 41)
+    q_truth = log_orientation(yaw, truth)
+    focal = np.full(len(yaw), 0.9)
+    # Camera at (50, -5, 4) tilted 12 deg downward looking toward +Y (pitch center at y=30)
+    tilt_down = np.radians(12.0)
+    look_y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])  # cam z -> +Y, cam y -> -Z
+    rot_x = np.array(
+        [[1.0, 0.0, 0.0], [0.0, np.cos(tilt_down), -np.sin(tilt_down)], [0.0, np.sin(tilt_down), np.cos(tilt_down)]]
+    )
+    cal = PitchCalibration(
+        position=np.array([50.0, -5.0, 4.0]),
+        base_rotation=look_y @ rot_x,
+        focal_scale=1.0,
+        aspect=9.0 / 16.0,
+        rms_error_m=0.0,
+        residuals_m=(),
+    )
+    points = np.array(
+        [[x, y] for x in (10.0, 30.0, 50.0, 70.0, 90.0) for y in (10.0, 30.0, 55.0)],
+        dtype=np.float64,
+    )
+    landmarks: list[Landmark] = []
+    for frame in (0, 10, 20, 30, 40):
+        uv, in_front = pitch_to_pixels(cal, points, q_truth[frame], float(focal[frame]))
+        for (px, py), (u, v), ok in zip(points, uv, in_front):
+            if ok and 0.0 <= u <= 1.0 and 0.0 <= v <= 9.0 / 16.0:
+                landmarks.append(Landmark(frame=frame, u=float(u), v=float(v), pitch_x=float(px), pitch_y=float(py)))
+    assert len(landmarks) >= 10
+    fit = fit_pan_axis(prior, yaw, landmarks, focal, cal.aspect, fixed_height_m=4.0)
+    assert np.isfinite(fit.rms_m) and fit.rms_m < 0.25
+    assert abs(fit.model.scale - truth.scale) < 0.03
+    assert float(np.degrees(np.arccos(np.clip(fit.model.axis @ truth.axis, -1.0, 1.0)))) < 1.5
