@@ -546,48 +546,38 @@ def _team_assignment(
     features = (features - feature_mean) / feature_std
     clusters = 3 if len(ids) >= 3 * num_teams else num_teams
 
-    # Seed from the a-axis extremes: the reddest and the least-red strong track (plus the least saturated as the
-    # "other" seed when a third cluster is wanted). Kits are usually told apart by redness vs not-redness, and
-    # seeding from the extremes beats seeding from saturation, which lands on whatever is most garish (measured:
-    # a dark-orange bystander) instead of on a kit.
-    a_column = features[:, 1]
-    seeds = [int(np.argmax(a_column)), int(np.argmin(a_column))]
-    if clusters == 3:
-        seeds.append(int(np.argmin(features[:, 3])))
-    kmeans = KMeans(n_clusters=clusters, n_init=1, init=features[seeds], random_state=0).fit(
+    # Use k-means++ with multiple restarts instead of a single-outlier seed: seeding from argmax(a)/argmin(a)
+    # with n_init=1 let a handful of bright teal or grass-leak tracks claim an entire cluster and displaced the
+    # real second team on both 2026-10-24 matches (1,186 vs 4 and 943 vs 80 tracks).
+    kmeans = KMeans(n_clusters=clusters, init="k-means++", n_init=10, random_state=0).fit(
         features, sample_weight=weights
     )
     centers, labels = kmeans.cluster_centers_, kmeans.labels_
 
     sizes = np.bincount(labels, minlength=clusters)
-    # The two TEAM clusters are the two most colorful (highest mean saturation in standardized space), not the
-    # two largest: measured on the real game the red team was the SMALLEST of three clusters (36 of 150 strong
-    # tracks) and the size rule dropped it in favor of a gray/teal junk cluster. A gray "other" cluster is
-    # unsaturated by definition, so saturation picks the kits and size never overrides them.
-    cluster_sat = [float(features[labels == c, 3].mean()) if np.any(labels == c) else -1.0 for c in range(clusters)]
     other_cluster = None
     if clusters == 3:
-        # The "other" cluster is whichever cluster looks like non-team people: clearly smaller than the teams
-        # (a referee is one person) or clearly unsaturated (gray junk). Measured on the synthetic game, the
-        # neon referee out-saturated both teams, so "least saturated" alone mislabels the referee a team and
-        # "most saturated" alone mislabels a team the referee - each candidate is checked against both tests.
+        # Only reserve a third "other" cluster (referee / keeper / junk) when the smallest cluster is genuinely
+        # tiny relative to the two teams. Never drop a cluster just for being unsaturated — white, gray, black, and
+        # maroon kits are all unsaturated in standardized space and were previously thrown into -1 (dropping the
+        # entire Maroon team on 2026-10-24_08-56 and leaving Blue with 100% possession).
+        smallest = int(np.argmin(sizes))
         reference = float(np.median(sizes)) or 1.0
-        for candidate in range(clusters):
-            small = sizes[candidate] < 0.4 * reference
-            unsaturated = cluster_sat[candidate] <= 0.0
-            if small or unsaturated:
-                others = [c for c in range(clusters) if c != candidate]
-                if float(sum(int(sizes[c]) for c in others)) >= 0.5 * float(sizes.sum()):
-                    other_cluster = candidate
-                    break
-    team_clusters = (
-        [c for c in range(clusters) if c != other_cluster]
-        if other_cluster is not None
-        else list(np.argsort(-np.asarray(cluster_sat))[:num_teams])
-    )
+        if sizes[smallest] < 0.4 * reference:
+            other_cluster = smallest
+        else:
+            # All three clusters are substantial (typically one team split into sunlit vs shaded halves):
+            # refit k=2 so that team stays together rather than dropping a quarter of its players into -1.
+            clusters = num_teams
+            kmeans = KMeans(n_clusters=clusters, init="k-means++", n_init=10, random_state=0).fit(
+                features, sample_weight=weights
+            )
+            centers, labels = kmeans.cluster_centers_, kmeans.labels_
+            sizes = np.bincount(labels, minlength=clusters)
+    team_clusters = [c for c in range(clusters) if c != other_cluster][:num_teams]
 
     # Deterministic team ids across runs: the more red kit (standardized 'a' axis) is team 0.
-    team_clusters = sorted(team_clusters[:num_teams], key=lambda c: -centers[c, 1])
+    team_clusters = sorted(team_clusters, key=lambda c: -centers[c, 1])
     remap = {int(cluster): team for team, cluster in enumerate(team_clusters)}
     teams = {tid: remap.get(int(label), -1) for tid, label in zip(ids, labels)}
 

@@ -302,6 +302,70 @@ def test_the_weak_label_note_counts_only_labeled_tracks() -> None:
     assert _weak_labels(teams, quality) == [2]
 
 
+def test_team_clustering_keeps_unsaturated_real_team_when_outliers_are_tiny() -> None:
+    """A real white/maroon team must never be discarded as 'other' in favor of a tiny outlier cluster."""
+    from soccer_analytics.analysis.kit import DESCRIPTOR_SIZE
+    from soccer_analytics.analysis.projection import PitchDetections
+    from soccer_analytics.analysis.stage_b import TrackAssignment, _team_assignment
+
+    rng = np.random.default_rng(7)
+    n_frames = 20
+    rows_list: list[np.ndarray] = []
+    kits: list[np.ndarray] = []
+    tids: list[int] = []
+    frames: list[int] = []
+    tracks: dict[int, np.ndarray] = {}
+    row_cursor = 0
+
+    def add_group(count: int, desc_1_6: list[float], tid_start: int) -> None:
+        nonlocal row_cursor
+        for g in range(count):
+            tid = tid_start + g
+            idxs = np.arange(row_cursor, row_cursor + n_frames, dtype=np.int64)
+            tracks[tid] = idxs
+            for f in range(n_frames):
+                d = np.zeros(DESCRIPTOR_SIZE, dtype=np.float64)
+                d[0] = 0.85
+                d[1:6] = np.asarray(desc_1_6) + rng.normal(0.0, 1.5, size=5)
+                kits.append(d)
+                tids.append(tid)
+                frames.append(f)
+                rows_list.append(np.array([10.0, 10.0]))
+            row_cursor += n_frames
+
+    add_group(12, [100.0, 110.0, 90.0, 150.0, 140.0], 1)   # saturated blue team
+    add_group(12, [185.0, 128.0, 128.0, 15.0, 190.0], 100)  # unsaturated white team
+    add_group(2, [140.0, 100.0, 115.0, 180.0, 160.0], 200)  # tiny teal outlier cluster
+
+    total = row_cursor
+    dets = PitchDetections(
+        frame=np.asarray(frames, dtype=np.int32),
+        time=np.asarray(frames, dtype=np.float64) / 15.0,
+        xy=np.asarray(rows_list, dtype=np.float64),
+        sigma_m=np.full(total, 0.5),
+        valid=np.ones(total, dtype=bool),
+        height_px=np.full(total, 120.0),
+        box=np.zeros((total, 4), dtype=np.float64),
+        conf=np.full(total, 0.9),
+        kit=np.asarray(kits, dtype=np.float64),
+        det_track=np.full(total, -1, dtype=np.int32),
+        det_index=np.arange(total, dtype=np.int64),
+        aim_xy=np.zeros((n_frames, 2), dtype=np.float64),
+        camera_xy=np.zeros(2, dtype=np.float64),
+    )
+    assignment = TrackAssignment(np.asarray(tids, dtype=np.int32), {}, {}, tracks)
+    teams, _quality, _colors = _team_assignment(dets, assignment)
+
+    team0 = sum(1 for t in range(1, 13) if teams.get(t) == 0)
+    team1 = sum(1 for t in range(1, 13) if teams.get(t) == 1)
+    white0 = sum(1 for t in range(100, 112) if teams.get(t) == 0)
+    white1 = sum(1 for t in range(100, 112) if teams.get(t) == 1)
+    assert max(team0, team1) == 12
+    assert max(white0, white1) == 12
+    assert (team0 == 12 and white1 == 12) or (team1 == 12 and white0 == 12)
+    assert teams.get(200) == -1 and teams.get(201) == -1
+
+
 def test_a_clean_match_does_not_report_weak_labels() -> None:
     """The synthetic kits are plainly separable, so a note about weakly separated colors would be crying wolf.
 
