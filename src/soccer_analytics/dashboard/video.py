@@ -398,6 +398,112 @@ def encoder_command(
     return command
 
 
+def _iter_bmff_boxes(data: bytes, start: int = 0, end: int | None = None):
+    """Yield ``(box_type, payload_start, box_end)`` for ISO BMFF boxes within ``data[start:end]``."""
+    limit = len(data) if end is None else min(len(data), end)
+    pos = start
+    while pos + 8 <= limit:
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        box_type = data[pos + 4 : pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > limit:
+                return
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = limit - pos
+        if size < header or pos + size > limit:
+            return
+        yield box_type, pos + header, pos + size
+        pos += size
+
+
+def has_complete_moov(data: bytes) -> bool:
+    """Whether ``data`` already contains a complete ``moov`` box (or is clearly not an fMP4 stream).
+
+    Used by the live HTTP route to peek at just the initialization segment before sending headers so it can
+    advertise the exact ``X-Stream-Codecs`` header for Media Source Extensions without stalling non-MP4 streams.
+    """
+    if len(data) < 8:
+        return False
+    if data[4:8] != b"ftyp":
+        return True  # not an ISO BMFF header (e.g. test fixture bytes): stream immediately
+    pos = 0
+    while pos + 8 <= len(data):
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        box_type = data[pos + 4 : pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > len(data):
+                return False
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:
+            return False
+        if size < header:
+            return True
+        if pos + size > len(data):
+            return False
+        if box_type == b"moov":
+            return True
+        pos += size
+    return False
+
+
+def _format_hevc_codec(hvcc: bytes) -> str | None:
+    """Format an RFC 6381 ``hvc1.*`` codec string from an ``hvcC`` box payload."""
+    if len(hvcc) < 13:
+        return None
+    byte1 = hvcc[1]
+    space = (byte1 >> 6) & 0x03
+    tier = (byte1 >> 5) & 0x01
+    profile_idc = byte1 & 0x1F
+    compat = int.from_bytes(hvcc[2:6], "big")
+    # Bit-reverse the 32-bit general_profile_compatibility_flags per ISO/IEC 14496-15 E.3.
+    compat_rev = int(f"{compat:032b}"[::-1], 2)
+    constraints = hvcc[6:12].rstrip(b"\x00")
+    level_idc = hvcc[12]
+    space_prefix = ("", "A", "B", "C")[space]
+    tier_char = "H" if tier else "L"
+    parts = [f"hvc1.{space_prefix}{profile_idc}.{compat_rev:X}.{tier_char}{level_idc}"]
+    if constraints:
+        parts.extend(f"{b:02X}" for b in constraints)
+    return ".".join(parts)
+
+
+def parse_fmp4_codecs(data: bytes) -> str | None:
+    """Return an RFC 6381 ``codecs`` string parsed from an fMP4 ``moov`` box, or ``None``.
+
+    Produces strings like ``avc1.4d401f,mp4a.40.2`` straight from the encoder's own ``avcC`` / ``hvcC`` and
+    ``mp4a`` boxes so Safari's ``MediaSource`` / ``ManagedMediaSource`` always gets exact profile/level info.
+    """
+    moov_range: tuple[int, int] | None = None
+    for box_type, payload_start, box_end in _iter_bmff_boxes(data):
+        if box_type == b"moov":
+            moov_range = (payload_start, box_end)
+            break
+    if moov_range is None:
+        return None
+    moov = data[moov_range[0] : moov_range[1]]
+    codecs: list[str] = []
+    avcc_idx = moov.find(b"avcC")
+    if avcc_idx != -1 and avcc_idx + 8 <= len(moov):
+        payload = moov[avcc_idx + 4 : avcc_idx + 8]
+        codecs.append(f"avc1.{payload[1]:02x}{payload[2]:02x}{payload[3]:02x}")
+    else:
+        hvcc_idx = moov.find(b"hvcC")
+        if hvcc_idx != -1 and hvcc_idx >= 4:
+            box_size = int.from_bytes(moov[hvcc_idx - 4 : hvcc_idx], "big")
+            if box_size >= 17 and hvcc_idx + box_size - 4 <= len(moov):
+                formatted = _format_hevc_codec(moov[hvcc_idx + 4 : hvcc_idx + box_size - 4])
+                if formatted:
+                    codecs.append(formatted)
+    if b"mp4a" in moov:
+        codecs.append("mp4a.40.2")
+    return ",".join(codecs) if codecs else None
+
+
 class _StderrTail:
     """The last lines an encoder printed, drained on a thread so a chatty process cannot block on a full pipe."""
 

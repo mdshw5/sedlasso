@@ -418,14 +418,22 @@
         other: '#9ca3af',
       };
 
-      // WebKit-family browsers (desktop Safari and every iOS browser) do not play the pane's endless fragmented
-      // MP4: their media stack probes with a byte range (Range: bytes=0-1) and expects a 206 with
-      // Content-Range - Apple's documented requirement - which a stream that has no length cannot answer. They
-      // get the MJPEG stream instead, which they have always played. Chromium (Chrome, Edge, Opera) and Gecko
-      // (Firefox) keep the encoded stream; ``onFootageError`` catches anything else that ever refuses it.
+      // WebKit-family browsers (desktop Safari and every iOS browser) will not play an endless fragmented MP4
+      // handed straight to <video src>: their media stack probes with Range: bytes=0-1 and expects 206 +
+      // Content-Range, which an endless stream cannot return. Modern Safari (macOS, iPadOS, and iOS 17.1+ via
+      // ManagedMediaSource) *can* play the exact same /live fMP4 through fetch() + Media Source Extensions,
+      // keeping full frame rate, audio, and a measurable clock. Older WebKit without MSE falls back to MJPEG.
       function webkitFamily() {
         const ua = navigator.userAgent || '';
         return /Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\//.test(ua);
+      }
+
+      function mediaSourceCtor() {
+        return window.ManagedMediaSource || window.MediaSource || null;
+      }
+
+      function shouldUseMse() {
+        return webkitFamily() && Boolean(mediaSourceCtor());
       }
 
       const state = {
@@ -464,10 +472,12 @@
         footageOverlays: {pitch: false, boxes: false, numbers: false, ball: false, hud: false, debug: false},
         footageKind: '', // what the pane currently shows: '' | 'still' | 'stream'
         // Which transport the pane plays: 'video' is the encoded /live stream (full rate, audio, a measurable
-        // clock); 'mjpeg' is the /stream MJPEG in the pane's own <img> - the fallback for WebKit-family
-        // browsers and for anything whose video loads keep failing.
-        footageMode: webkitFamily() ? 'mjpeg' : 'video',
+        // clock - native <video src> on Chromium/Firefox, fetch() + MediaSource/ManagedMediaSource on Safari);
+        // 'mjpeg' is the /stream MJPEG in the pane's own <img> - the fallback for older WebKit without MSE and
+        // for anything whose video loads keep failing.
+        footageMode: !webkitFamily() || mediaSourceCtor() ? 'video' : 'mjpeg',
         footageVideoFails: 0, // video-element errors since the last decoded frame; a few flip the mode
+        footageMse: null, // active {gen, abort, objectUrl, mediaSource, sourceBuffer} when streaming via MSE
         footageSeq: 0, // cache-buster per stream start
         footageToken: '', // identifies the live stream to the server's /stop endpoint
         footageSound: false, // the stream's audio: off until asked for (browsers block sound otherwise)
@@ -1571,7 +1581,185 @@
         renderFootageVisibility();
       }
 
+      function pickMseMime(MSE, headerCodecs) {
+        const candidates = headerCodecs
+          ? [`video/mp4; codecs="${headerCodecs}"`]
+          : [
+              'video/mp4; codecs="avc1.4d402a,mp4a.40.2"',
+              'video/mp4; codecs="avc1.64002a,mp4a.40.2"',
+              'video/mp4; codecs="avc1.4d401f,mp4a.40.2"',
+              'video/mp4; codecs="avc1.64001f,mp4a.40.2"',
+              'video/mp4; codecs="avc1.4d402a"',
+              'video/mp4; codecs="avc1.4d401f"',
+            ];
+        return candidates.find((mime) => MSE.isTypeSupported(mime)) || null;
+      }
+
+      function closeMseVideo() {
+        const mse = state.footageMse;
+        if (!mse) return;
+        state.footageMse = null;
+        try {
+          mse.abort.abort();
+        } catch {}
+        if (mse.reader) {
+          try {
+            mse.reader.cancel().catch(() => {});
+          } catch {}
+        }
+        if (mse.objectUrl) {
+          try {
+            URL.revokeObjectURL(mse.objectUrl);
+          } catch {}
+        }
+      }
+
+      function openMseVideo(url) {
+        const MSE = mediaSourceCtor();
+        if (!MSE) {
+          state.footageMode = 'mjpeg';
+          openFootage();
+          return;
+        }
+        closeMseVideo();
+        const abort = new AbortController();
+        const mediaSource = new MSE();
+        const objectUrl = URL.createObjectURL(mediaSource);
+        const mse = {gen: ++state.footageSeq, abort, mediaSource, objectUrl, sourceBuffer: null, reader: null};
+        state.footageMse = mse;
+        const isCurrent = () => state.footageMse === mse;
+
+        // ManagedMediaSource (iOS 17.1+ Safari) requires disableRemotePlayback before assigning src.
+        if (window.ManagedMediaSource && MSE === window.ManagedMediaSource) {
+          footageVideo.disableRemotePlayback = true;
+        }
+        let streamingAllowed = true;
+        if (typeof mediaSource.addEventListener === 'function') {
+          mediaSource.addEventListener('startstreaming', () => {
+            streamingAllowed = true;
+            if (mse.pump) mse.pump();
+          });
+          mediaSource.addEventListener('endstreaming', () => {
+            streamingAllowed = false;
+          });
+        }
+
+        footageVideo.muted = !state.footageSound;
+        footageVideo.src = objectUrl;
+        // Start playback synchronously while any user gesture (e.g. clicking Play with sound on) is still live.
+        const earlyPlay = footageVideo.play();
+        if (earlyPlay && earlyPlay.catch) earlyPlay.catch(() => {});
+
+        mediaSource.addEventListener(
+          'sourceopen',
+          async () => {
+            if (!isCurrent()) return;
+            try {
+              mediaSource.duration = Infinity;
+            } catch {}
+            let response;
+            try {
+              response = await fetch(url, {signal: abort.signal});
+            } catch (err) {
+              if (!isCurrent() || (err && err.name === 'AbortError')) return;
+              onFootageError({target: footageVideo});
+              return;
+            }
+            if (!isCurrent()) return;
+            if (!response.ok || !response.body) {
+              onFootageError({target: footageVideo});
+              return;
+            }
+            const mime = pickMseMime(MSE, response.headers.get('X-Stream-Codecs'));
+            if (!mime) {
+              closeMseVideo();
+              onFootageError({target: footageVideo});
+              return;
+            }
+            let sourceBuffer;
+            try {
+              sourceBuffer = mediaSource.addSourceBuffer(mime);
+            } catch {
+              if (!isCurrent()) return;
+              closeMseVideo();
+              onFootageError({target: footageVideo});
+              return;
+            }
+            mse.sourceBuffer = sourceBuffer;
+            const queue = [];
+            let ended = false;
+            const pump = () => {
+              if (!isCurrent() || sourceBuffer.updating || !streamingAllowed) return;
+              if (!queue.length) {
+                if (ended && mediaSource.readyState === 'open') {
+                  try {
+                    mediaSource.endOfStream();
+                  } catch {}
+                }
+                return;
+              }
+              // Keep the rolling buffer bounded so long matches never hit QuotaExceededError.
+              if (sourceBuffer.buffered.length > 0 && footageVideo.currentTime - sourceBuffer.buffered.start(0) > 15) {
+                try {
+                  sourceBuffer.remove(sourceBuffer.buffered.start(0), footageVideo.currentTime - 10);
+                  return;
+                } catch {}
+              }
+              const chunk = queue.shift();
+              try {
+                sourceBuffer.appendBuffer(chunk);
+              } catch (err) {
+                if (err && err.name === 'QuotaExceededError' && sourceBuffer.buffered.length > 0) {
+                  queue.unshift(chunk);
+                  const endEvict = Math.max(sourceBuffer.buffered.start(0) + 1, footageVideo.currentTime - 5);
+                  try {
+                    sourceBuffer.remove(sourceBuffer.buffered.start(0), endEvict);
+                  } catch {
+                    onFootageError({target: footageVideo});
+                  }
+                } else {
+                  if (isCurrent()) onFootageError({target: footageVideo});
+                }
+              }
+            };
+            mse.pump = pump;
+            sourceBuffer.addEventListener('updateend', pump);
+
+            const started = footageVideo.play();
+            if (started && started.catch) started.catch(() => {});
+
+            const reader = response.body.getReader();
+            mse.reader = reader;
+            try {
+              while (isCurrent()) {
+                const {done, value} = await reader.read();
+                if (!isCurrent()) break;
+                if (done) {
+                  ended = true;
+                  pump();
+                  break;
+                }
+                if (value && value.byteLength) {
+                  queue.push(value);
+                  pump();
+                }
+              }
+            } catch (err) {
+              if (!isCurrent() || (err && err.name === 'AbortError')) return;
+              onFootageError({target: footageVideo});
+            }
+          },
+          {once: true},
+        );
+      }
+
       function openLiveVideo(url) {
+        // On Safari/WebKit, stream the exact same /live fMP4 through fetch() + MediaSource/ManagedMediaSource
+        // (avoids AVFoundation's Range: bytes=0-1 probe). Chromium/Firefox use plain <video src> directly.
+        if (shouldUseMse()) {
+          openMseVideo(url);
+          return;
+        }
         // The live encoded stream in the pane's <video> element. The still stays on screen until the stream's
         // first frame is decoded (``loadeddata``), so an encoder start-up does not flash black. Unlike an MJPEG
         // <img>, a <video> really does abort its fetch when the source is cleared - the stop token below is
@@ -1584,6 +1772,7 @@
 
       function closeLiveVideo() {
         state.footageAwaitingFirstFrame = false;
+        closeMseVideo();
         footageVideo.removeAttribute('src');
         footageVideo.load(); // aborts the fetch in the browser, not only in the pane
         footageVideo.style.display = 'none';

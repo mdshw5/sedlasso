@@ -899,3 +899,77 @@ def test_a_single_audio_piece_maps_exactly_like_a_single_source() -> None:
     joined = " ".join(command)
     assert "-map 1:a:0?" in joined
     assert "concat" not in joined and "filter_complex" not in joined
+
+
+def _real_fmp4_bytes(*, with_audio: bool, codec: str = "libx264") -> bytes:
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=1",
+    ]
+    if with_audio:
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:duration=1"]
+    command += ["-c:v", codec, "-pix_fmt", "yuv420p", "-g", "15"]
+    if codec == "libx265":
+        command += ["-tag:v", "hvc1"]
+    if with_audio:
+        command += ["-c:a", "aac", "-b:a", "64k"]
+    command += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+    result = subprocess.run(command, capture_output=True, check=True)
+    return result.stdout
+
+
+def test_parse_fmp4_codecs_and_moov_detection() -> None:
+    from soccer_analytics.dashboard.video import has_complete_moov, parse_fmp4_codecs
+
+    # Non-MP4 bytes do not stall the live route waiting for a moov box.
+    assert has_complete_moov(b"chunk0chunk1") is True
+    assert parse_fmp4_codecs(b"chunk0chunk1") is None
+
+    with_audio = _real_fmp4_bytes(with_audio=True)
+    assert has_complete_moov(with_audio[:12]) is False
+    assert has_complete_moov(with_audio[:4096]) is True
+    codecs_audio = parse_fmp4_codecs(with_audio[:4096])
+    assert codecs_audio is not None
+    assert codecs_audio.startswith("avc1.")
+    assert codecs_audio.endswith(",mp4a.40.2")
+
+    silent = _real_fmp4_bytes(with_audio=False)
+    codecs_silent = parse_fmp4_codecs(silent[:4096])
+    assert codecs_silent is not None
+    assert codecs_silent.startswith("avc1.")
+    assert "mp4a" not in codecs_silent
+
+
+def test_live_route_sends_cors_and_stream_codecs_headers(tmp_path) -> None:
+    """Safari MSE uses cross-origin fetch() and needs CORS + exact X-Stream-Codecs."""
+    payload = _real_fmp4_bytes(with_audio=True)
+    parts = [payload[:300], payload[300:2500], payload[2500:]]
+
+    def real_live(_session, **_kwargs):
+        for part in parts:
+            yield part
+
+    match = _match()
+    server = _serve(tmp_path, match, live_chunks=real_live)
+    try:
+        host, port = server.server_address
+        connection = http.client.HTTPConnection(host, port, timeout=15)
+        connection.request("OPTIONS", "/live/synthetic.mp4")
+        pre = connection.getresponse()
+        assert pre.status == 204
+        assert pre.getheader("Access-Control-Allow-Origin") == "*"
+        assert "OPTIONS" in (pre.getheader("Access-Control-Allow-Methods") or "")
+        pre.read()
+
+        connection.request("GET", "/live/synthetic.mp4")
+        res = connection.getresponse()
+        assert res.status == 200
+        assert res.getheader("Access-Control-Allow-Origin") == "*"
+        assert "X-Stream-Codecs" in (res.getheader("Access-Control-Expose-Headers") or "")
+        header_codecs = res.getheader("X-Stream-Codecs")
+        assert header_codecs is not None and header_codecs.startswith("avc1.") and "mp4a.40.2" in header_codecs
+        assert res.read() == payload
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()

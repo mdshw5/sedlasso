@@ -64,8 +64,10 @@ from soccer_analytics.dashboard.video import (
     VideoError,
     clip_key,
     encode_clip,
+    has_complete_moov,
     iter_direct_mjpeg_frames,
     iter_live_chunks,
+    parse_fmp4_codecs,
 )
 from soccer_analytics.geometry.pitch_calibration import pitch_to_pixels
 from soccer_analytics.ingest.ffmpeg_reader import grab_frame
@@ -1699,6 +1701,15 @@ class MatchStreamHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass  # the viewer closed the tab (or stopped reading); nothing to report
 
+    def do_OPTIONS(self) -> None:  # noqa: N802 - the base class's name
+        """CORS preflight for cross-origin dashboard fetches (e.g. Safari MSE reading ``/live``)."""
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
+
     def do_POST(self) -> None:  # noqa: N802 - the base class's name
         # ``sendBeacon`` can only POST; the stop endpoint accepts both so a page can say goodbye on unload.
         parsed = urlparse(self.path)
@@ -1840,17 +1851,43 @@ class MatchStreamHandler(BaseHTTPRequestHandler):
             # *draining* a media fetch (the MJPEG pane taught this), so the page must end its own encoder.
             token = os.urandom(6).hex()
             src = f"/live/{match_id}.mp4" + ("?" + "&".join(params + [f"token={token}"]))
-            media = f"<video src='{src}' controls autoplay muted></video>"
+            media = f"<video id='player' src='{src}' controls autoplay muted playsinline></video>"
             note = (
                 "The live encode runs at what this machine can render: 1080p at the source's frame rate keeps "
-                "up better than 4K. Unmute in the player for the match audio. Safari and other WebKit browsers "
-                "will not play this endless fragmented MP4 (their media stack wants byte ranges or HLS) - use "
-                "the MJPEG link there; the dashboard pane falls back to it automatically."
+                "up better than 4K. Unmute in the player for the match audio. Safari uses MediaSource / "
+                "ManagedMediaSource over fetch() automatically."
             )
             beacon = (
-                "<script>window.addEventListener('pagehide',()=>{const u=new URL("
-                "document.querySelector('video').src,location);const t=u.searchParams.get('token');"
-                "if(t)navigator.sendBeacon('/stop?token='+encodeURIComponent(t));});</script>"
+                "<script>"
+                "const v=document.getElementById('player');"
+                "const src=v.getAttribute('src');"
+                "const ua=navigator.userAgent||'';"
+                "const isWK=/Safari\\//.test(ua)&&!/Chrome\\/|Chromium\\/|Edg\\/|OPR\\//.test(ua);"
+                "const MSE=window.ManagedMediaSource||window.MediaSource||null;"
+                "const ac=new AbortController();"
+                "if(isWK&&MSE){"
+                "v.removeAttribute('src');if(window.ManagedMediaSource&&MSE===window.ManagedMediaSource)v.disableRemotePlayback=true;"
+                "const ms=new MSE();const url=URL.createObjectURL(ms);v.src=url;"
+                "ms.addEventListener('sourceopen',async()=>{"
+                "try{ms.duration=Infinity;}catch{}"
+                "try{const res=await fetch(src,{signal:ac.signal});"
+                "if(!res.ok||!res.body)throw new Error('HTTP '+res.status);"
+                "const ch=res.headers.get('X-Stream-Codecs');"
+                "const cands=ch?['video/mp4; codecs=\"'+ch+'\"']:['video/mp4; codecs=\"avc1.4d402a,mp4a.40.2\"','video/mp4; codecs=\"avc1.64002a,mp4a.40.2\"','video/mp4; codecs=\"avc1.4d401f,mp4a.40.2\"','video/mp4; codecs=\"avc1.4d402a\"'];"
+                "const mime=cands.find(m=>MSE.isTypeSupported(m));if(!mime)throw new Error('unsupported codec');"
+                "const sb=ms.addSourceBuffer(mime);const reader=res.body.getReader();const q=[];let ended=false;"
+                "const pump=()=>{if(sb.updating||!q.length){if(ended&&!sb.updating&&ms.readyState==='open')try{ms.endOfStream();}catch{}return;}"
+                "if(sb.buffered.length&&v.currentTime-sb.buffered.start(0)>15){try{sb.remove(sb.buffered.start(0),v.currentTime-10);return;}catch{}}"
+                "const c=q.shift();try{sb.appendBuffer(c);}catch(e){if(e&&e.name==='QuotaExceededError'&&sb.buffered.length){q.unshift(c);try{sb.remove(sb.buffered.start(0),Math.max(sb.buffered.start(0)+1,v.currentTime-5));}catch{}}else throw e;}};"
+                "sb.addEventListener('updateend',pump);"
+                "v.play().catch(()=>{});"
+                "while(true){const {done,value}=await reader.read();if(done){ended=true;pump();break;}q.push(value);pump();}"
+                "}catch(e){if(e&&e.name!=='AbortError')console.error(e);}"
+                "},{once:true});"
+                "}"
+                "window.addEventListener('pagehide',()=>{ac.abort();const u=new URL(src,location);"
+                "const t=u.searchParams.get('token');if(t)navigator.sendBeacon('/stop?token='+encodeURIComponent(t));});"
+                "</script>"
             )
         else:
             src = f"/stream/{match_id}.mjpg" + ("?" + "&".join(params) if params else "")
@@ -2109,14 +2146,6 @@ class MatchStreamHandler(BaseHTTPRequestHandler):
             overlay_layers = self._overlay_layers(query)
             token = query.get("token", "")[:64]
             control = self.server.register_control(token) if token else None
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            # The same watchdog as the MJPEG stream: a viewer that stops reading without closing (a browser
-            # navigating away keeps the fetch half-open) blocks the next frame write, and the timeout is what
-            # ends the encode then - the stop beacon usually gets there first.
-            self.connection.settimeout(STREAM_WRITE_TIMEOUT_S)
             chunks = self.server.live_chunks(
                 session,
                 start_s=start_s,
@@ -2131,10 +2160,50 @@ class MatchStreamHandler(BaseHTTPRequestHandler):
                 audio=audio,
                 codec=codec,
             )
+            # Peek at the initialization segment (typically ~1.3 KB inside the first chunk) before sending
+            # headers so we can expose the exact RFC 6381 codec string via ``X-Stream-Codecs`` for Safari MSE.
+            # Non-MP4 bytes (e.g. unit-test fixtures) pass through immediately on the first chunk.
+            prefix = bytearray()
+            eof = False
             try:
-                for chunk in chunks:
-                    self.wfile.write(chunk)
+                while len(prefix) < 256 * 1024:
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        eof = True
+                        break
+                    prefix.extend(chunk)
+                    if has_complete_moov(prefix):
+                        break
+            except VideoError as error:
+                chunks.close()
+                self._send_text(
+                    500,
+                    f"{error}\n",
+                    extra_headers={"Access-Control-Allow-Origin": "*"},
+                )
+                return
+            stream_codecs = parse_fmp4_codecs(bytes(prefix)) if prefix else None
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Stream-Codecs")
+            if stream_codecs:
+                self.send_header("X-Stream-Codecs", stream_codecs)
+            self.end_headers()
+            # The same watchdog as the MJPEG stream: a viewer that stops reading without closing (a browser
+            # navigating away keeps the fetch half-open) blocks the next frame write, and the timeout is what
+            # ends the encode then - the stop beacon usually gets there first.
+            self.connection.settimeout(STREAM_WRITE_TIMEOUT_S)
+            try:
+                if prefix:
+                    self.wfile.write(prefix)
                     self.wfile.flush()
+                if not eof:
+                    for chunk in chunks:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
             except VideoError:
                 pass  # headers are out; closing the connection is the only signal left to send
             finally:
