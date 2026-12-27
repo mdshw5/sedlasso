@@ -121,14 +121,14 @@ def encoder_quality_args(encoder: str, *, live: bool = False) -> list[str]:
     """
     if encoder.endswith("nvenc"):
         if live:
-            return ["-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", "28", "-maxrate", "4M", "-bufsize", "2M"]
+            return ["-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", "28", "-maxrate", "5M", "-bufsize", "10M"]
         return ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "23"]
     if "265" in encoder or "hevc" in encoder:
         if live:
-            return ["-preset", "veryfast", "-crf", "25", "-maxrate", "4M", "-bufsize", "2M"]
+            return ["-preset", "veryfast", "-crf", "25", "-maxrate", "5M", "-bufsize", "10M"]
         return ["-preset", "medium", "-crf", "25"]
     if live:
-        return ["-preset", "veryfast", "-crf", "24", "-maxrate", "4M", "-bufsize", "2M"]
+        return ["-preset", "veryfast", "-crf", "24", "-maxrate", "5M", "-bufsize", "10M"]
     return ["-preset", "medium", "-crf", "20"]
 
 
@@ -239,7 +239,7 @@ def direct_encoder_command(
     rate = max(0.01, float(rate))
     sample_fps = direct_sample_fps(rate, source_fps, display_fps)
     output_rate = max(1.0, sample_fps * rate)
-    gop = max(1, int(round(output_rate * (0.5 if live else 2.0))))
+    gop = max(1, int(round(output_rate * (1.0 if live else 2.0))))
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     command += _direct_input_args(video_pieces, rate=rate, pace=pace, hwaccel=hwaccel)

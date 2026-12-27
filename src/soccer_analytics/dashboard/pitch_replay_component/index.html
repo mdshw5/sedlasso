@@ -449,7 +449,10 @@
         selected: null,
         heatCanvas: null,
         heatKey: '',
-        index: [], // per player: {byFrame: {frame: i}}
+        index: [], // per player: {byFrame: {frame: i}, minFrame, maxFrame}
+        buckets: [], // 150-frame buckets -> players active in that span (avoids scanning 4k tracks every rAF)
+        seenStamp: new Int32Array(0),
+        drawStamp: 0,
         pitchCanvas: null,
         cssW: 0,
         events: [], // tagged and detected events, drawn on the timeline strip
@@ -779,6 +782,30 @@
       // ---------------------------------------------------------------------------------------------------
       // Playback loop.
       // ---------------------------------------------------------------------------------------------------
+      const BUCKET_FRAMES = 150;
+
+      function playersInRange(fromFrame, toFrame) {
+        const b0 = Math.max(0, Math.floor(fromFrame / BUCKET_FRAMES));
+        const b1 = Math.floor(toFrame / BUCKET_FRAMES);
+        if (b0 === b1) return state.buckets[b0] || [];
+        const out = [];
+        const stamp = ++state.drawStamp;
+        const seen = state.seenStamp;
+        for (let b = b0; b <= b1; b++) {
+          const list = state.buckets[b];
+          if (!list) continue;
+          for (let k = 0; k < list.length; k++) {
+            const p = list[k];
+            const idx = p.index_in_list;
+            if (seen[idx] !== stamp) {
+              seen[idx] = stamp;
+              out.push(p);
+            }
+          }
+        }
+        return out;
+      }
+
       function positionOf(player, frame, frac) {
         const entry = state.index[player.index_in_list].byFrame;
         const p = entry[frame];
@@ -911,10 +938,14 @@
 
         if (state.trails) {
           const trailFrames = TRAIL_SECONDS * fps;
-          for (const player of state.data.players) {
+          const fromFrame = Math.max(0, frame - trailFrames);
+          const trailPlayers = playersInRange(fromFrame, frame);
+          for (const player of trailPlayers) {
             if (state.selected !== null && player.track_id !== state.selected) continue;
+            const meta = state.index[player.index_in_list];
+            if (meta.maxFrame < fromFrame || meta.minFrame > frame) continue;
             const points = [];
-            for (let f = Math.max(0, frame - trailFrames); f <= frame; f++) {
+            for (let f = Math.max(fromFrame, meta.minFrame); f <= Math.min(frame, meta.maxFrame); f++) {
               const p = positionOf(player, f, 0);
               if (p) points.push(p);
             }
@@ -938,7 +969,8 @@
 
         const radius = Math.max(4.0, 0.85 * g.scale);
         drawAttackArrows(frame);
-        for (const player of state.data.players) {
+        const markerPlayers = playersInRange(frame, frame);
+        for (const player of markerPlayers) {
           const p = positionOf(player, frame, frac);
           if (!p) continue;
           const px = g.x(p[0]);
@@ -1996,13 +2028,29 @@
         const attackChanged =
           previous !== null && JSON.stringify(state.data.attack || null) !== previousAttack;
         state.index = [];
+        state.buckets = [];
+        state.seenStamp = new Int32Array(state.data.players.length);
+        state.drawStamp = 0;
         state.data.players.forEach((player, i) => {
           player.index_in_list = i;
           const byFrame = {};
-          player.frames.forEach((frame, j) => {
+          let minF = Infinity;
+          let maxF = -Infinity;
+          for (let j = 0; j < player.frames.length; j++) {
+            const frame = player.frames[j];
             byFrame[frame] = j;
-          });
-          state.index.push({byFrame});
+            if (frame < minF) minF = frame;
+            if (frame > maxF) maxF = frame;
+          }
+          state.index.push({byFrame, minFrame: minF, maxFrame: maxF});
+          if (minF <= maxF) {
+            const b0 = Math.floor(minF / BUCKET_FRAMES);
+            const b1 = Math.floor(maxF / BUCKET_FRAMES);
+            for (let b = b0; b <= b1; b++) {
+              if (!state.buckets[b]) state.buckets[b] = [];
+              state.buckets[b].push(player);
+            }
+          }
         });
         state.time = attackChanged ? Math.min(previousTime, state.data.duration_s) : 0;
         scrub.max = String(state.data.duration_s);
