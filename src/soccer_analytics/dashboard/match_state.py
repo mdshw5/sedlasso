@@ -98,12 +98,19 @@ def _saved_segment(directory: Path, record) -> tuple[str | None, tuple[float, fl
         return None, None
 
     recorded_set = {path.resolve() for path in recorded}
-    recorded_candidates = [candidate for candidate in candidates if candidate[0].resolve() in recorded_set]
+    dir_resolved = directory.resolve()
+    local_candidates = [
+        candidate
+        for candidate in candidates
+        if dir_resolved in candidate[0].resolve().parents
+    ]
+    pool = local_candidates if local_candidates else candidates
+    recorded_candidates = [candidate for candidate in pool if candidate[0].resolve() in recorded_set]
     if recorded_candidates:
         path, meta = recorded_candidates[-1]
     else:
         path, meta = max(
-            candidates,
+            pool,
             key=lambda candidate: (candidate[0] / "meta.json").stat().st_mtime_ns,
         )
     return str(path), _segment_window(meta)

@@ -274,3 +274,46 @@ def test_match_artifact_health_states(tmp_path):
     assert stale["jerseys"] == "stale"
     assert stale["events"] == "stale"
     assert stale["reid"] == "ok"
+
+
+# --- cross-linked segment guards -----------------------------------------------------------------------------
+
+
+def test_saved_segment_and_add_segment_ignore_foreign_match_segments(tmp_path):
+    import json
+    from soccer_analytics.analysis.library import MatchLibrary, MatchRecord
+    from soccer_analytics.dashboard.match_state import _saved_segment
+
+    # Create two matches under a shared analysis/ root.
+    m1_dir = tmp_path / "analysis" / "match_a"
+    m2_dir = tmp_path / "analysis" / "match_b"
+    s1 = m1_dir / "segments" / "seg_a"
+    s2 = m2_dir / "segments" / "seg_b"
+    for s, start, end in ((s1, 10.0, 100.0), (s2, 200.0, 500.0)):
+        s.mkdir(parents=True)
+        (s / "meta.json").write_text(json.dumps({"start_s": start, "end_s": end}))
+
+    lib = MatchLibrary(tmp_path / "analysis")
+    rec_a = MatchRecord(
+        match_id="match_a",
+        sources=["a.mp4"],
+        segments=[str(s1), str(s2)],  # simulate stale cross-link to match_b
+    )
+    lib.save(rec_a, m1_dir)
+
+    # _saved_segment must prefer match_a's own segment over the cross-linked match_b segment.
+    chosen_path, window = _saved_segment(m1_dir, lib.load("match_a"))
+    assert chosen_path == str(s1)
+    assert window == (10.0, 100.0)
+
+    # add_segment must deduplicate resolved paths and reject segments inside another match's analysis dir.
+    lib.add_segment("match_a", str(s1))
+    lib.add_segment("match_a", str(s2))
+    assert len(lib.load("match_a").segments) == 2  # existing untouched; no new duplicate or second cross-link
+    rec_b = MatchRecord(match_id="match_b", sources=["b.mp4"], segments=[])
+    lib.save(rec_b, m2_dir)
+    lib.add_segment("match_b", str(s1))
+    assert lib.load("match_b").segments == []
+    lib.add_segment("match_b", str(s2))
+    lib.add_segment("match_b", str(s2))
+    assert len(lib.load("match_b").segments) == 1

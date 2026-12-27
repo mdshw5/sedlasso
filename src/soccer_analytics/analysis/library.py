@@ -366,11 +366,23 @@ class MatchLibrary:
         return record
 
     def add_segment(self, match_id: str, segment_dir: str | Path) -> MatchRecord:
-        """Remember that a segment directory belongs to this match, so the archive says what has been produced."""
+        """Remember that a segment directory belongs to this match, so the archive says what has been produced.
+
+        Deduplicates by resolved path and refuses segments that live inside another match's ``analysis/`` folder
+        so a stray cross-link can never hijack this match on another mount point.
+        """
         record = self.load(match_id)
         directory = self.path(match_id)
         entry = resolve_path(str(segment_dir), directory)
-        if entry not in record.segments:
+        resolved = Path(entry).resolve()
+        # Refuse a segment sitting inside a *different* match's analysis/<other_id>/ directory.
+        parts = resolved.parts
+        if ANALYSIS_DIRNAME in parts:
+            idx = parts.index(ANALYSIS_DIRNAME)
+            if idx + 1 < len(parts) and parts[idx + 1] != directory.name:
+                return record
+        existing = {Path(resolve_path(seg, directory)).resolve() for seg in record.segments}
+        if resolved not in existing:
             record.segments.append(entry)
             self.save(record)
         return record
