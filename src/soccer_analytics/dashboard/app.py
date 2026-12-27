@@ -71,11 +71,14 @@ from soccer_analytics.analysis.library import (
 )
 from soccer_analytics.analysis.kit import color_hex, color_name, suggest_team_name
 from soccer_analytics.analysis.jerseys import merge_numbers
+from soccer_analytics.analysis.presets import CameraFieldPreset, PresetLibrary
 from soccer_analytics.analysis.projection import fit_segment_pan_axis, segment_poses
 from soccer_analytics.analysis.rosters import RosterLibrary, team_rosters_for
 from soccer_analytics.analysis.stage_a import SegmentConfig, load_segment, read_status, resolve_window, segment_dir_for
+from soccer_analytics.geometry.anchor_frames import suggest_anchor_frames
 from soccer_analytics.geometry.gimbal_motion import (
     PanModel,
+    aligned_log_for_segment,
     load_pan_model,
     save_pan_model,
     segment_has_log,
@@ -83,11 +86,14 @@ from soccer_analytics.geometry.gimbal_motion import (
 )
 from soccer_analytics.geometry.pitch_lines import LineObservation, observations_to_landmarks
 from soccer_analytics.geometry.pitch_markings import markings_for, with_goal_width
+from soccer_analytics.dashboard.match_state import ArtifactStatus, match_artifact_health
 from soccer_analytics.dashboard.pitch_clicks import (
     actual_center,
     canvas_scale,
     clamp01,
+    conditioning_hint,
     frame_change,
+    frame_outlier_summary,
     frame_points,
     inside_crop,
     landmark_help,
@@ -1377,6 +1383,52 @@ def timeline_overlay_payload(
     return overlay_payload(samples, (sample["frame"] / fps for sample in samples), mode="interpolate")
 
 
+@st.cache_data(show_spinner=False, max_entries=8)
+def _anchor_frames_cached(segment_dir: str, fingerprint: str) -> list[dict]:
+    """Cache suggested Left/Center/Right calibration anchor frames for a segment."""
+    segment, _q, _focal = segment_and_poses_cached(segment_dir, fingerprint, "")
+    aligned = aligned_log_for_segment(segment)
+    anchors = suggest_anchor_frames(segment, aligned)
+    return [
+        {
+            "slot": a.slot,
+            "label": a.label,
+            "frame": a.frame,
+            "time_s": a.time_s,
+            "yaw_deg": a.yaw_deg,
+            "zoom_factor": a.zoom_factor,
+            "pan_rate_deg_per_frame": a.pan_rate_deg_per_frame,
+        }
+        for a in anchors
+    ]
+
+
+def _render_health_strip(statuses: list[ArtifactStatus]) -> None:
+    """Compact pill strip showing freshness of Cal, Pan axis, ReID, Report, Jerseys, and Events."""
+    palette = {
+        "ok": ("#166534", "#dcfce7", "#86efac", "●"),
+        "stale": ("#92400e", "#fef3c7", "#fcd34d", "▲"),
+        "missing": ("#475569", "#f1f5f9", "#cbd5e1", "○"),
+        "na": ("#64748b", "#f8fafc", "#e2e8f0", "–"),
+    }
+    pills = []
+    for item in statuses:
+        fg, bg, border, dot = palette.get(item.state, palette["missing"])
+        detail = item.detail.replace('"', "&quot;")
+        pills.append(
+            f'<span title="{detail}" style="display:inline-flex;align-items:center;gap:4px;'
+            f"padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500;"
+            f'color:{fg};background:{bg};border:1px solid {border};margin-right:6px;margin-bottom:4px;">'
+            f"<span>{dot}</span><span>{item.label}</span></span>"
+        )
+    st.markdown(
+        '<div style="display:flex;flex-wrap:wrap;align-items:center;margin:2px 0 8px 0;">'
+        + "".join(pills)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def line_landmarks_for_match(library: MatchLibrary, match_id: str) -> list:
     """Cached automatic line observations for this match, or an empty list when the scan has not run.
 
@@ -1451,18 +1503,12 @@ def fit_pan_axis_from_clicks(
     clicks = [{"frame": lm.frame, "u": lm.u, "v": lm.v, "label": lm.label} for lm in landmarks]
     click_count = len(landmarks)
     excluded_clicks = {index for index in calibration.excluded if index < click_count}
-    click_rms = float(
-        np.sqrt(
-            np.mean(
-                [
-                    residual
-                    for index, residual in enumerate(calibration.residuals_m[:click_count])
-                    if index not in excluded_clicks
-                ]
-                or [0.0]
-            )
-        )
-    )
+    click_inliers = [
+        residual
+        for index, residual in enumerate(calibration.residuals_m[:click_count])
+        if index not in excluded_clicks
+    ]
+    click_rms = float(np.sqrt(np.mean(np.square(click_inliers)))) if click_inliers else 0.0
     st.session_state["calib_axis_message"] = (
         f"Tripod axis fitted: click RMS {click_rms:.2f} m (trimmed fit RMS {fit.rms_m:.2f} m). "
         "The projection now uses the fitted axis."
@@ -1497,6 +1543,11 @@ def fit_from_clicks(
     for the clicks to pin down, which measurably tightens a four-click fit.
     """
     landmarks = landmarks_from_points(labeled, land_table)
+    clicks = [{"frame": lm.frame, "u": lm.u, "v": lm.v, "label": lm.label} for lm in landmarks]
+    # Always preserve pending clicks on disk so a rejected or ill-conditioned fit never loses the user's clicking
+    # work across a refresh. The saved calibration.json is only overwritten when the fit passes validation below.
+    if clicks:
+        library.save_clicks(match_id, clicks, (length_m, width_m), source=source)
     chain = {point["frame"]: (q[point["frame"]], float(focal[point["frame"]])) for point, _ in labeled}
     try:
         calibration = calibrate(
@@ -1505,7 +1556,7 @@ def fit_from_clicks(
     except Exception as exc:  # noqa: BLE001 - reported on the page
         # Keep the cause for the page: one generic sentence hid real bugs behind "check the labels" - the solver
         # saying *why* it failed is the difference between a five-minute fix and a hunt.
-        st.session_state["calib_fit_error"] = f"{type(exc).__name__}: {exc}"
+        st.session_state["calib_fit_error"] = f"{type(exc).__name__}: {exc}. Your clicks were saved."
         return None
     # A 3-DOF axis fit belongs to the segment, not to one click set: a later re-label or re-click must not throw it
     # away. The q the caller passed already comes from the sidecar (segment_and_poses_cached keys on its mtime), so
@@ -1530,15 +1581,15 @@ def fit_from_clicks(
         else:
             cause = diagnosis.reason or "fewer than four clicks agree with each other"
         st.session_state["calib_fit_error"] = (
-            "the refit is not usable - " + cause + ". The saved calibration was left unchanged."
+            "the refit is not usable - "
+            + cause
+            + ". Your pending clicks were saved, and the saved calibration was left unchanged."
         )
         return None
     st.session_state.pop("calib_fit_error", None)
-    clicks = [{"frame": lm.frame, "u": lm.u, "v": lm.v, "label": lm.label} for lm in landmarks]
     st.session_state["calibration"] = calibration.to_json()
     st.session_state["calib_landmarks"] = clicks
     library.save_calibration(match_id, calibration)
-    library.save_clicks(match_id, clicks, (length_m, width_m), source=source)
     return calibration
 
 
@@ -3693,7 +3744,10 @@ if segment is not None:
     format_col, length_col, width_col, goal_col = st.columns([2, 1, 1, 1])
     with format_col:
         format_name = st.selectbox(
-            "Match format", list(MATCH_FORMATS), index=list(MATCH_FORMATS).index(stored_format)
+            "Match format",
+            list(MATCH_FORMATS),
+            index=list(MATCH_FORMATS).index(stored_format),
+            key=f"match_format::{match_id}",
         )
     # Youth pitches are marked to the format's convention but not to a surveyor's tolerance. The format supplies
     # the templates (markings, landmark list); these numbers are what the click coordinates are actually built
@@ -3754,6 +3808,80 @@ if segment is not None:
         + f", {markings.goal_width_m:.2f} m goal"
     )
     st.caption(f"**{format_name} markings:** {markings_detail}. These are the markings the fit and overlay expect.")
+    # Camera & field presets: save/apply venue dimensions and rig reference values across matches.
+    preset_lib = PresetLibrary()
+    saved_presets = preset_lib.list_presets()
+    with st.expander("Camera & field presets", expanded=False):
+        apply_col, save_col = st.columns([1, 1])
+        with apply_col:
+            if saved_presets:
+                preset_names = [p.name for p in saved_presets]
+                selected_name = st.selectbox(
+                    "Saved preset",
+                    preset_names,
+                    key=f"preset_pick::{match_id}",
+                )
+                selected_preset = next(p for p in saved_presets if p.name == selected_name)
+                hint_bits = [
+                    f"{selected_preset.format}",
+                    f"{selected_preset.pitch_length_m:.1f} x {selected_preset.pitch_width_m:.1f} m",
+                ]
+                if selected_preset.goal_width_m is not None:
+                    hint_bits.append(f"goal {selected_preset.goal_width_m:.2f} m")
+                if selected_preset.yaw_scale is not None:
+                    hint_bits.append(f"yaw scale {selected_preset.yaw_scale:.4f}")
+                if selected_preset.focal_scale is not None:
+                    hint_bits.append(f"focal {selected_preset.focal_scale:.2f}x")
+                st.caption(" · ".join(hint_bits))
+                if st.button("Apply preset", key=f"preset_apply::{match_id}"):
+                    record.format = selected_preset.format if selected_preset.format in MATCH_FORMATS else format_name
+                    record.pitch_length_m = float(selected_preset.pitch_length_m)
+                    record.pitch_width_m = float(selected_preset.pitch_width_m)
+                    record.goal_width_m = (
+                        float(selected_preset.goal_width_m)
+                        if selected_preset.goal_width_m is not None
+                        else markings_for(record.format).goal_width_m
+                    )
+                    library.save(record)
+                    for prefix in ("match_format", "pitch_length", "pitch_width", "goal_width"):
+                        for k in list(st.session_state):
+                            if k.startswith(f"{prefix}::{match_id}"):
+                                st.session_state.pop(k, None)
+                    st.session_state.pop("calibration", None)
+                    st.session_state["calib_points"] = []
+                    st.session_state["calib_landmarks"] = []
+                    st.session_state["calib_seeded"] = []
+                    st.session_state.pop("calib_fit_signature", None)
+                    st.toast(f"Applied preset '{selected_preset.name}'.", icon=":material/check_circle:")
+                    st.rerun()
+            else:
+                st.caption("No saved presets yet. Save this field's dimensions once and reuse them on future matches.")
+        with save_col:
+            new_preset_name = st.text_input(
+                "Save current field & camera as",
+                placeholder="e.g. Home Field 9v9",
+                key=f"preset_new_name::{match_id}",
+            )
+            if st.button("Save preset", key=f"preset_save::{match_id}", disabled=not new_preset_name.strip()):
+                cal_now = saved_calibration(library, match_id, expected_source=analysis_source)
+                pm_now = load_pan_model(segment) if segment is not None else None
+                preset = CameraFieldPreset(
+                    name=new_preset_name.strip(),
+                    format=format_name,
+                    pitch_length_m=float(length_m),
+                    pitch_width_m=float(width_m),
+                    goal_width_m=float(goal_width_m),
+                    camera_height_m=float(cal_now.position[2]) if cal_now is not None else CAMERA_HEIGHT_M,
+                    yaw_scale=(
+                        float(pm_now.scale)
+                        if pm_now is not None
+                        else (float(cal_now.pan_model["scale"]) if cal_now is not None and cal_now.pan_model else None)
+                    ),
+                    focal_scale=float(cal_now.focal_scale) if cal_now is not None else None,
+                )
+                preset_lib.save(preset)
+                st.toast(f"Saved preset '{preset.name}'.", icon=":material/bookmark_added:")
+                st.rerun()
     record_goal_width = (
         record.goal_width_m
         if record.goal_width_m is not None
@@ -3944,6 +4072,19 @@ are sure of.
     @st.fragment
     def _step2_calibration_panel() -> None:
         """Isolate Step 2 gestures (aim, zoom, scrub, click) so they do not rerun Steps 1, 3, and 4."""
+        # Artifact freshness status strip (Cal · Pan axis · ReID · Report · Jerseys · Events).
+        if match_id is not None:
+            cal_check = saved_calibration(library, match_id, expected_source=analysis_source)
+            pose_mismatch = cal_check is not None and segment is not None and cal_check.pose_source != segment_pose_source(segment)
+            _render_health_strip(
+                match_artifact_health(
+                    library.path(match_id),
+                    segment_dir,
+                    has_log=segment_has_log(segment) if segment is not None else None,
+                    pose_source_mismatch=pose_mismatch,
+                )
+            )
+
         jump_nonce = int(st.session_state.get("calib_jump_nonce", 0))
         component_key = f"calib::{chosen}::{jump_nonce}"
         gesture = parse_result(st.session_state.get(component_key))
@@ -3961,6 +4102,35 @@ are sure of.
             moved_frame = frame_change(gesture.frame, st.session_state.get("calib_reference", 0), frame_count)
             if moved_frame is not None:
                 st.session_state["calib_reference"] = moved_frame
+
+        # Quick jump buttons to the sharpest, widest-angle, lowest-pan anchor frames across the heading range.
+        suggested_anchors = _anchor_frames_cached(str(segment_dir), step2_fingerprint)
+        if suggested_anchors:
+            def _jump_to_anchor(target_frame: int) -> None:
+                st.session_state["calib_reference"] = int(np.clip(target_frame, 0, max(0, frame_count - 1)))
+                st.session_state["calib_center"] = (0.5, 0.5)
+                st.session_state["calib_jump_nonce"] = int(st.session_state.get("calib_jump_nonce", 0)) + 1
+
+            anchor_cols = st.columns([1.4, 1, 1, 1])
+            with anchor_cols[0]:
+                st.caption("**Jump to best frame**\n(widest view, calm pan)")
+            for col, anchor in zip(anchor_cols[1:], suggested_anchors):
+                with col:
+                    yaw_txt = f"{anchor['yaw_deg']:+.0f}°" if anchor["yaw_deg"] is not None else _clock(anchor["time_s"])
+                    zoom_txt = f", zoom step {anchor['zoom_factor']:.0f}" if anchor["zoom_factor"] is not None else ""
+                    st.button(
+                        f"{anchor['label']} · #{anchor['frame']} ({yaw_txt})",
+                        key=f"anchor_jump::{chosen}::{anchor['slot']}",
+                        on_click=_jump_to_anchor,
+                        args=(anchor["frame"],),
+                        help=(
+                            f"Frame {anchor['frame']} at {_clock(anchor['time_s'])}"
+                            + (f", heading {anchor['yaw_deg']:+.1f}°" if anchor["yaw_deg"] is not None else "")
+                            + zoom_txt
+                            + f", pan {anchor['pan_rate_deg_per_frame']:.2f}°/frame."
+                        ),
+                        width="stretch",
+                    )
 
         reference = int(np.clip(st.session_state.get("calib_reference", 0), 0, max(0, frame_count - 1)))
         if proxy_ready:
@@ -4368,6 +4538,18 @@ are sure of.
                 + ". Tag each click with its own landmark - an untagged click displays the list's first entry."
             )
 
+        # Live conditioning hint so the user knows which landmark to click next before or after a weak fit.
+        cal_for_hint = saved_calibration(library, match_id, expected_source=analysis_source)
+        hint_text = conditioning_hint(
+            cal_for_hint,
+            labeled,
+            land_table,
+            pitch_length_m=length_m,
+            pitch_width_m=width_m,
+        )
+        if hint_text:
+            st.caption(f"💡 {hint_text}")
+
         # The calibration refits itself whenever the clicks change - a click, a re-label or a removal is a new
         # measurement, and the fit is seconds, so there is nothing to wait for. The button stays for the two cases the
         # automatic pass cannot see: a refit against a changed camera-motion source, and "just fit it again".
@@ -4433,8 +4615,9 @@ are sure of.
                     or not segment_has_log(segment)
                     or not has_saved_cal
                 ),
-                help="Run white-line observation detection in the background (CPU-only), cache "
-                     "line_observations.json beside the match, and refit the pan axis and calibration through them.",
+                help="Auto-selects ~30 crisp widest-zoom, low-pan frames spread across the camera's yaw range, "
+                     "runs white-line detection in the background (CPU-only), caches line_observations.json beside "
+                     "the match, and refits the pan axis and calibration with a before→after RMS summary.",
             ):
                 _start_line_scan(library, match_id, segment_dir)
                 st.toast("Queued white-line scan + pan-axis refit.", icon=":material/schedule:")
@@ -4579,6 +4762,39 @@ are sure of.
                     + ", ".join(f"#{i + 1}" for i in calibration.excluded)
                     + " - those clicks look wrong; check them on the frame."
                 )
+            def _drop_frame_clicks(target_frame: int) -> None:
+                """Remove every click on one systematically bad frame and let the calibration refit."""
+                st.session_state["calib_points"] = [
+                    point
+                    for point in st.session_state.get("calib_points", [])
+                    if int(point.get("frame", -1)) != int(target_frame)
+                ]
+                st.session_state["calib_seeded"] = [
+                    seed
+                    for seed in st.session_state.get("calib_seeded", [])
+                    if int(seed.get("frame", -1)) != int(target_frame)
+                ]
+                st.session_state.pop("calib_fit_signature", None)
+
+            bad_frames = frame_outlier_summary(calibration, used)
+            if bad_frames:
+                worst_frame = bad_frames[0]
+                st.warning(
+                    f"Frame **{worst_frame.frame}** looks systematically off: {worst_frame.bad_count}/"
+                    f"{worst_frame.click_count} click(s) exceed 10 m error (median {worst_frame.median_error_m:.1f} m, "
+                    f"max {worst_frame.max_error_m:.1f} m)."
+                )
+                frame_drop_cols = st.columns(min(len(bad_frames), 3))
+                for col, bad in zip(frame_drop_cols, bad_frames[:3]):
+                    with col:
+                        st.button(
+                            f"Drop bad frame {bad.frame} ({bad.click_count} clicks, med {bad.median_error_m:.1f} m)",
+                            key=f"drop_bad_frame::{match_id}::{bad.frame}",
+                            on_click=_drop_frame_clicks,
+                            args=(bad.frame,),
+                            help="Remove all clicks from this frame and refit from the remaining frames.",
+                        )
+
             outliers = sorted(set(calibration.excluded) | set(diagnosis.disagreeing))
             if outliers:
                 st.button(

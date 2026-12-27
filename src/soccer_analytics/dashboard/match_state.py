@@ -18,6 +18,21 @@ from pathlib import Path
 
 from soccer_analytics.analysis.game import MANIFEST_FILE, GameRecord, find_for_video, manifest_dir
 from soccer_analytics.analysis.library import MatchLibrary
+from soccer_analytics.analysis.reid import REID_FILE
+from soccer_analytics.geometry.gimbal_motion import PAN_MODEL_FILE
+
+# Files written together in one pipeline step can land slightly apart on disk; ignore sub-2s ordering jitter.
+MTIME_GRACE_S = 2.0
+
+
+@dataclass(frozen=True)
+class ArtifactStatus:
+    """Status pill data for one match artifact."""
+
+    key: str
+    label: str
+    state: str  # "ok", "stale", "missing", or "na"
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -174,3 +189,108 @@ def match_footage(library: MatchLibrary, match_id: str) -> MatchFootage:
         window=window,
         missing=tuple(missing),
     )
+
+
+def _mtime(path: Path | None) -> float | None:
+    if path is None or not path.exists():
+        return None
+    try:
+        return float(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _is_newer(upstream: float | None, downstream: float | None, grace_s: float = MTIME_GRACE_S) -> bool:
+    return upstream is not None and downstream is not None and upstream > downstream + grace_s
+
+
+def match_artifact_health(
+    match_dir: str | Path,
+    segment_dir: str | Path | None = None,
+    *,
+    has_log: bool | None = None,
+    pose_source_mismatch: bool = False,
+    grace_s: float = MTIME_GRACE_S,
+) -> list[ArtifactStatus]:
+    """Compute status pills for Cal, Pan axis, ReID, Report, Jerseys, and Events."""
+    mdir = Path(match_dir)
+    sdir = Path(segment_dir) if segment_dir is not None else None
+
+    cal_mtime = _mtime(mdir / "calibration.json")
+    clicks_mtime = _mtime(mdir / "clicks.json")
+    pan_mtime = _mtime(sdir / PAN_MODEL_FILE) if sdir is not None else None
+    meta_mtime = _mtime(sdir / "meta.json") if sdir is not None else None
+    reid_mtime = _mtime(sdir / REID_FILE) if sdir is not None else None
+    report_mtime = _mtime(mdir / "report.json")
+    jerseys_mtime = _mtime(mdir / "jerseys.json")
+    events_mtime = _mtime(mdir / "events.json")
+    lines_mtime = _mtime(mdir / "line_observations.json")
+
+    statuses: list[ArtifactStatus] = []
+
+    if cal_mtime is None:
+        statuses.append(ArtifactStatus("cal", "Cal", "missing", "No saved calibration yet"))
+    elif pose_source_mismatch:
+        statuses.append(ArtifactStatus("cal", "Cal", "stale", "Fitted against a different camera-motion source"))
+    elif _is_newer(pan_mtime, cal_mtime, grace_s):
+        statuses.append(ArtifactStatus("cal", "Cal", "stale", "Pan axis model is newer than calibration"))
+    else:
+        statuses.append(ArtifactStatus("cal", "Cal", "ok", "Calibration saved"))
+
+    if has_log is False:
+        statuses.append(ArtifactStatus("pan", "Pan axis", "na", "No gimbal log for this segment"))
+    elif pan_mtime is None:
+        statuses.append(ArtifactStatus("pan", "Pan axis", "missing", "Using physical prior (not fitted yet)"))
+    elif _is_newer(clicks_mtime, pan_mtime, grace_s):
+        statuses.append(ArtifactStatus("pan", "Pan axis", "stale", "Clicks changed after pan axis fit"))
+    elif _is_newer(lines_mtime, pan_mtime, grace_s):
+        statuses.append(ArtifactStatus("pan", "Pan axis", "stale", "Line observations newer than pan axis fit"))
+    else:
+        detail = "Fitted" + (" with line observations" if lines_mtime is not None else " from clicks")
+        statuses.append(ArtifactStatus("pan", "Pan axis", "ok", detail))
+
+    if reid_mtime is None:
+        statuses.append(ArtifactStatus("reid", "ReID", "missing", "OSNet ReID embeddings not extracted yet"))
+    elif _is_newer(meta_mtime, reid_mtime, grace_s):
+        statuses.append(ArtifactStatus("reid", "ReID", "stale", "Segment updated after ReID extraction"))
+    else:
+        statuses.append(ArtifactStatus("reid", "ReID", "ok", "OSNet embeddings ready"))
+
+    if report_mtime is None:
+        statuses.append(ArtifactStatus("report", "Report", "missing", "Report not built yet"))
+    else:
+        reasons = []
+        if _is_newer(cal_mtime, report_mtime, grace_s):
+            reasons.append("calibration")
+        if _is_newer(pan_mtime, report_mtime, grace_s):
+            reasons.append("pan axis")
+        if _is_newer(reid_mtime, report_mtime, grace_s):
+            reasons.append("ReID")
+        if _is_newer(jerseys_mtime, report_mtime, grace_s):
+            reasons.append("jerseys")
+        if reasons:
+            statuses.append(ArtifactStatus("report", "Report", "stale", f"Older than {', '.join(reasons)}"))
+        else:
+            statuses.append(ArtifactStatus("report", "Report", "ok", "Up to date"))
+
+    if jerseys_mtime is None:
+        statuses.append(ArtifactStatus("jerseys", "Jerseys", "missing", "Shirt-number scan not run yet"))
+    elif _is_newer(cal_mtime, jerseys_mtime, grace_s):
+        statuses.append(ArtifactStatus("jerseys", "Jerseys", "stale", "Calibration changed after jersey scan"))
+    else:
+        statuses.append(ArtifactStatus("jerseys", "Jerseys", "ok", "Shirt numbers scanned"))
+
+    if events_mtime is None:
+        statuses.append(ArtifactStatus("events", "Events", "missing", "No event log yet"))
+    else:
+        reasons = []
+        if _is_newer(cal_mtime, events_mtime, grace_s):
+            reasons.append("calibration")
+        if _is_newer(report_mtime, events_mtime, grace_s):
+            reasons.append("report")
+        if reasons:
+            statuses.append(ArtifactStatus("events", "Events", "stale", f"Older than {', '.join(reasons)}"))
+        else:
+            statuses.append(ArtifactStatus("events", "Events", "ok", "Events up to date"))
+
+    return statuses

@@ -25,6 +25,7 @@ exactly when the pan is fastest.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -170,6 +171,7 @@ def detect_line_observations(
     max_pan_deg_per_frame: float = MAX_PAN_DEG_PER_FRAME,
     start_frame: int = 0,
     end_frame: int | None = None,
+    frames: Iterable[int] | None = None,
     on_progress=None,
 ) -> list[LineObservation]:
     """Scan sampled frames for white-line crossings near the predicted markings.
@@ -180,20 +182,25 @@ def detect_line_observations(
     only measures across the line, so the along-line coordinate stays the prediction's), and ``direction`` is
     the predicted line's image normal.
 
-    ``start_frame``/``end_frame`` restrict the scan to a window, which is how a whole-game decode is avoided when
-    fitting the pan axis from a few representative passages; the default is the whole segment.
+    ``frames`` selects an explicit list of analysis frames (e.g. from ``select_line_scan_frames``), bypassing
+    uniform ``stride`` sampling. ``start_frame``/``end_frame`` restrict the scan to a window, which is how a
+    whole-game decode is avoided when fitting the pan axis from a few representative passages; the default is
+    the whole segment.
     """
-    pan = _pan_rates(segment, len(q))
     stop = len(q) if end_frame is None else min(len(q), max(0, end_frame))
     start = max(0, min(len(q), start_frame))
-    sampled = [f for f in range(start, stop, stride) if pan[f] <= max_pan_deg_per_frame]
+    if frames is not None:
+        sampled = sorted({int(f) for f in frames if start <= int(f) < stop})
+    else:
+        pan = _pan_rates(segment, len(q))
+        sampled = [f for f in range(start, stop, stride) if pan[f] <= max_pan_deg_per_frame]
     images = _grab_sampled_frames(segment, sampled)
     segments = pitch_marking_lines(length_m, width_m, format_name=format_name)
 
     focal_arr = np.asarray(focal, dtype=np.float64)
     observations: list[LineObservation] = []
     for done, frame in enumerate(sampled):
-        if on_progress is not None and (done % 10 == 0 or done == len(sampled) - 1):
+        if on_progress is not None and (done % 5 == 0 or done == len(sampled) - 1):
             on_progress((done + 1) / len(sampled))
         image = images.get(frame)
         if image is None:

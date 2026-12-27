@@ -532,6 +532,116 @@ def split_duplicate_clicks(
     return kept, dropped
 
 
+@dataclass(frozen=True)
+class FrameOutlier:
+    """A clicked frame whose landmarks systematically disagree with the fitted camera."""
+
+    frame: int
+    click_count: int
+    bad_count: int
+    median_error_m: float
+    max_error_m: float
+    indices: tuple[int, ...]
+
+
+def frame_outlier_summary(
+    calibration: PitchCalibration,
+    clicks: list[dict],
+    *,
+    threshold_m: float = 10.0,
+    min_bad_fraction: float = 0.75,
+) -> list[FrameOutlier]:
+    """Identify clicked frames where most or all clicks exceed ``threshold_m`` of error.
+
+    Catches whole-frame problems (wrong clip offset, gimbal timestamp spike, clicking the neighboring pitch) so
+    the dashboard can offer one click to drop the entire frame instead of deleting its landmarks one by one.
+    Returns frames ordered worst-median error first.
+    """
+    residuals = list(calibration.residuals_m)
+    count = min(len(residuals), len(clicks))
+    by_frame: dict[int, list[tuple[int, float]]] = {}
+    for idx in range(count):
+        click = clicks[idx]
+        if "frame" not in click:
+            continue
+        frame = int(click["frame"])
+        by_frame.setdefault(frame, []).append((idx, float(residuals[idx])))
+
+    flagged: list[FrameOutlier] = []
+    for frame, entries in by_frame.items():
+        errs = np.asarray([e for _i, e in entries], dtype=np.float64)
+        bad_count = int(np.sum(errs > threshold_m))
+        if bad_count == 0:
+            continue
+        fraction = bad_count / len(entries)
+        median_err = float(np.median(errs))
+        if fraction >= min_bad_fraction and median_err > threshold_m:
+            flagged.append(
+                FrameOutlier(
+                    frame=frame,
+                    click_count=len(entries),
+                    bad_count=bad_count,
+                    median_error_m=median_err,
+                    max_error_m=float(np.max(errs)),
+                    indices=tuple(i for i, _e in entries),
+                )
+            )
+    return sorted(flagged, key=lambda item: (-item.median_error_m, item.frame))
+
+
+def conditioning_hint(
+    calibration: PitchCalibration | None,
+    labeled: Iterable[tuple[dict, str]],
+    land_table: dict[str, tuple[float, float]],
+    *,
+    pitch_length_m: float,
+    pitch_width_m: float,
+) -> str | None:
+    """Short actionable guidance on what landmark to click next to better constrain the camera."""
+    entries = [(point, label) for point, label in labeled if label in land_table]
+    if len(entries) < 4:
+        return f"Add {4 - len(entries)} more spread landmark(s) to solve the camera."
+
+    coords = np.asarray([land_table[label] for _point, label in entries], dtype=np.float64)
+    frames = {int(point["frame"]) for point, _label in entries if "frame" in point}
+    xs, ys = coords[:, 0], coords[:, 1]
+    L = max(1.0, float(pitch_length_m))
+    W = max(1.0, float(pitch_width_m))
+
+    suggestions: list[str] = []
+    # Check collinearity first: all clicks on one line cannot constrain a homography or pose.
+    if len(coords) >= 3 and np.linalg.matrix_rank(coords - coords.mean(axis=0), tol=0.5) < 2:
+        suggestions.append("all clicks lie on one line — add a landmark off that line (e.g. halfway near/far or a penalty spot)")
+    else:
+        if float(ys.min()) > 0.25 * W:
+            near_opts = [name for name in ("corner near-left", "corner near-right", "halfway near") if name in land_table]
+            suggestions.append(
+                "add a near-side landmark"
+                + (f" ({' or '.join(f'`{n}`' for n in near_opts[:2])})" if near_opts else "")
+            )
+        if float(ys.max()) < 0.75 * W:
+            far_opts = [name for name in ("corner far-left", "corner far-right", "halfway far") if name in land_table]
+            suggestions.append(
+                "add a far-side landmark"
+                + (f" ({' or '.join(f'`{n}`' for n in far_opts[:2])})" if far_opts else "")
+            )
+        if float(xs.max() - xs.min()) < 0.35 * L:
+            mid_or_opp = "the opposite end" if (xs.mean() < 0.35 * L or xs.mean() > 0.65 * L) else "a corner or goal post"
+            suggestions.append(f"spread clicks wider along the length (add {mid_or_opp})")
+
+    if calibration is not None and (calibration.ill_conditioned or calibration.ambiguous):
+        if len(frames) < 2:
+            suggestions.append("try adding 2–3 landmarks at a different heading (Left/Center/Right button above)")
+        if not suggestions:
+            suggestions.append("add a near-side corner or halfway mark at a different frame")
+        prefix = "Camera is poorly constrained" if calibration.ill_conditioned else "Camera pose is ambiguous"
+        return f"{prefix}: " + "; ".join(suggestions) + "."
+
+    if suggestions and len(entries) < 6:
+        return "To strengthen the fit: " + "; ".join(suggestions) + "."
+    return None
+
+
 def project_landmarks(
     calibration: PitchCalibration, table: dict[str, tuple[float, float]], q: np.ndarray, focal: float, frame_width: int
 ) -> dict[str, tuple[float, float]]:

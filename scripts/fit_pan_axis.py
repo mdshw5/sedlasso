@@ -35,6 +35,7 @@ from soccer_analytics.analysis.library import MatchLibrary  # noqa: E402
 from soccer_analytics.analysis.projection import fit_segment_pan_axis, segment_poses  # noqa: E402
 from soccer_analytics.analysis.stage_a import load_segment  # noqa: E402
 from soccer_analytics.dashboard.pitch_clicks import landmark_table  # noqa: E402
+from soccer_analytics.geometry.anchor_frames import select_line_scan_frames  # noqa: E402
 from soccer_analytics.geometry.gimbal_motion import aligned_log_for_segment, save_pan_model  # noqa: E402
 from soccer_analytics.geometry.pitch_calibration import Landmark  # noqa: E402
 from soccer_analytics.geometry.pitch_lines import (  # noqa: E402
@@ -115,7 +116,18 @@ def main() -> int:
     parser.add_argument("--segment", default=None, help="segment directory (default: the match's first one)")
     parser.add_argument("--lines-file", default=None, help=f"line observations JSON (default: <match>/{LINE_FILE})")
     parser.add_argument("--detect-lines", action="store_true", help="scan the video for white-line observations")
-    parser.add_argument("--line-stride", type=int, default=200, help="frame stride for --detect-lines")
+    parser.add_argument(
+        "--line-count",
+        type=int,
+        default=30,
+        help="target number of auto-selected crisp wide-zoom frames spread across yaw (default: 30)",
+    )
+    parser.add_argument(
+        "--line-stride",
+        type=int,
+        default=None,
+        help="override auto frame selection with a uniform frame stride for --detect-lines",
+    )
     parser.add_argument("--line-start", type=int, default=0, help="first analysis frame to scan for lines")
     parser.add_argument("--line-end", type=int, default=None, help="one past the last analysis frame to scan")
     parser.add_argument("--height", type=float, default=CAMERA_HEIGHT_M, help="rig height in meters (known)")
@@ -160,6 +172,7 @@ def main() -> int:
 
     lines_file = Path(args.lines_file) if args.lines_file else match_dir / LINE_FILE
     line_landmarks: list[Landmark] = []
+    scan_frames: list[int] | None = None
     if args.detect_lines:
         print("scanning for line observations (one decode pass)...", flush=True)
         # If the archive moved since Stage A ran, fall back to the game.json beside the match directory.
@@ -168,6 +181,19 @@ def main() -> int:
             candidate = match_dir / "game.json"
             if candidate.exists():
                 segment.meta["video"] = str(candidate)
+        if args.line_stride is None:
+            scan_frames = select_line_scan_frames(
+                segment,
+                aligned,
+                target_count=args.line_count,
+                start_frame=args.line_start,
+                end_frame=args.line_end,
+            )
+            print(
+                f"auto-selected {len(scan_frames)} crisp low-pan frames across yaw"
+                + (f" (range {scan_frames[0]}..{scan_frames[-1]})" if scan_frames else ""),
+                flush=True,
+            )
         _write_status(status_path, state="running", stage="lines", progress=0.08, message="Scanning video for white lines...")
         observations = detect_line_observations(
             segment,
@@ -176,9 +202,10 @@ def main() -> int:
             length_m=record.pitch_length_m,
             width_m=record.pitch_width_m,
             format_name=record.format,
-            stride=args.line_stride,
+            stride=args.line_stride if args.line_stride is not None else 200,
             start_frame=args.line_start,
             end_frame=args.line_end,
+            frames=scan_frames,
             on_progress=lambda fraction: _write_status(
                 status_path,
                 state="running",
@@ -211,6 +238,18 @@ def main() -> int:
         print("no line observations supplied; fitting from clicks alone", flush=True)
 
     all_landmarks = click_landmarks + line_landmarks
+    click_count = len(click_landmarks)
+    before_excluded = tuple(i for i in calibration.excluded if i < click_count)
+    before_inliers = [
+        r for i, r in enumerate(calibration.residuals_m[:click_count]) if i not in before_excluded
+    ]
+    before_click_rms = float(np.sqrt(np.mean(np.square(before_inliers)))) if before_inliers else float("nan")
+    before_scale = (
+        float(calibration.pan_model["scale"])
+        if calibration.pan_model and "scale" in calibration.pan_model
+        else None
+    )
+
     _write_status(status_path, state="running", stage="fit", progress=0.85, message=f"Fitting pan axis with {len(line_landmarks)} line observation(s)...")
     fit_started = time.time()
     result = fit_segment_pan_axis(segment, all_landmarks, fixed_height_m=args.height)
@@ -225,13 +264,21 @@ def main() -> int:
         flush=True,
     )
     print(f"  axis {np.round(fit.model.axis, 4)} scale {fit.model.scale:.4f}", flush=True)
-    click_count = len(click_landmarks)
     click_residuals = refined.residuals_m[:click_count]
     click_excluded = tuple(i for i in refined.excluded if i < click_count)
-    click_rms = float(
-        np.sqrt(np.mean([r for i, r in enumerate(click_residuals) if i not in click_excluded] or [0.0]))
+    after_inliers = [r for i, r in enumerate(click_residuals) if i not in click_excluded]
+    click_rms = float(np.sqrt(np.mean(np.square(after_inliers)))) if after_inliers else float("nan")
+    scale_summary = (
+        f"scale {before_scale:.4f} -> {fit.model.scale:.4f}"
+        if before_scale is not None
+        else f"scale {fit.model.scale:.4f}"
     )
-    print(f"refit calibration: click RMS {click_rms:.3f} m, excluded clicks {len(click_excluded)}", flush=True)
+    print(
+        f"before -> after: click RMS {before_click_rms:.3f} -> {click_rms:.3f} m, "
+        f"excluded {len(before_excluded)} -> {len(click_excluded)}, {scale_summary}, "
+        f"lines {len(line_landmarks)}",
+        flush=True,
+    )
     _print_click_residuals(refined, [lm.label for lm in click_landmarks], "refit clicks")
 
     if args.dry_run:
@@ -243,10 +290,14 @@ def main() -> int:
     diagnostic = {
         "fitted_model": fit.model.to_json(),
         "trimmed_rms_m": fit.rms_m,
-        "click_rms_m": click_rms,
+        "before_click_rms_m": before_click_rms if np.isfinite(before_click_rms) else None,
+        "before_click_excluded": list(before_excluded),
+        "before_scale": before_scale,
+        "click_rms_m": click_rms if np.isfinite(click_rms) else None,
         "click_residuals_m": list(click_residuals),
         "click_excluded": list(click_excluded),
         "line_observations": len(line_landmarks),
+        "scan_frames": len(scan_frames) if scan_frames is not None else None,
         "height_m": args.height,
     }
     (match_dir / "pan_axis_fit.json").write_text(json.dumps(diagnostic, indent=2))
@@ -255,7 +306,11 @@ def main() -> int:
         state="done",
         stage="done",
         progress=1.0,
-        message=f"Saved pan axis ({len(line_landmarks)} line obs, click RMS {click_rms:.2f} m).",
+        message=(
+            f"Saved pan axis ({len(line_landmarks)} line obs, "
+            f"RMS {before_click_rms:.2f} -> {click_rms:.2f} m, "
+            f"excl {len(before_excluded)} -> {len(click_excluded)})."
+        ),
     )
     print(f"saved {match_dir / 'calibration.json'}, {segment_dir / 'pan_model.json'}, and pan_axis_fit.json")
     return 0
