@@ -680,8 +680,48 @@ def _stitch_tracks(
     return merged
 
 
+def _is_touchline_bystander_voter(
+    detections: PitchDetections,
+    rows: np.ndarray,
+    *,
+    pitch_length_m: float | None = None,
+    pitch_width_m: float | None = None,
+) -> bool:
+    """True for a track that should not vote on team kit colors (outside the lines or stationary).
+
+    Sideline coaches, parents, and lawn-chair spectators sit just outside the touchlines wearing dark jackets
+    that pull k-means team centers toward gray. Excluding them from the *voting* pool leaves them free to be
+    classified later (so real wingers near a throw-in still get a team label) without poisoning the centers.
+    """
+    xy = detections.xy[rows]
+    finite = xy[np.isfinite(xy).all(axis=1)]
+    if len(finite) == 0:
+        return True
+    if pitch_length_m is not None and pitch_width_m is not None:
+        med_x, med_y = float(np.median(finite[:, 0])), float(np.median(finite[:, 1]))
+        pad = 0.5
+        if (
+            med_x < pad
+            or med_x > float(pitch_length_m) - pad
+            or med_y < pad
+            or med_y > float(pitch_width_m) - pad
+        ):
+            return True
+    times = detections.time[rows]
+    if len(times) >= 2 and float(times.max() - times.min()) >= 10.0 and len(finite) >= 2:
+        extent = float(np.hypot(np.ptp(finite[:, 0]), np.ptp(finite[:, 1])))
+        if extent < 8.0:
+            return True
+    return False
+
+
 def _team_assignment(
-    detections: PitchDetections, assignment: TrackAssignment, *, num_teams: int = 2
+    detections: PitchDetections,
+    assignment: TrackAssignment,
+    *,
+    num_teams: int = 2,
+    pitch_length_m: float | None = None,
+    pitch_width_m: float | None = None,
 ) -> tuple[dict[int, int], dict[int, float], dict[int, np.ndarray]]:
     """Cluster per-track kit descriptors into teams, plus a possible "other" cluster for the referee.
 
@@ -722,7 +762,7 @@ def _team_assignment(
     # Only tracks with REAL color evidence may vote: enough player-sized observations, and crops that were
     # mostly kit rather than grass (a crop that is half grass is not a kit reading at all). Measured on the real
     # game this cuts ~2800 tracks to ~150 - the rest are fragments whose gray medians would outvote the kits.
-    strong: dict[int, tuple[np.ndarray, float]] = {}
+    base_strong: dict[int, tuple[np.ndarray, float]] = {}
     for tid, (descriptor, weight) in per_track.items():
         chosen = _track_kit_rows(detections, assignment.tracks[tid])
         if chosen is None:
@@ -731,7 +771,17 @@ def _team_assignment(
             continue
         if weight < _team_min_evidence(len(detections.time), rate):
             continue
-        strong[tid] = (descriptor, weight)
+        base_strong[tid] = (descriptor, weight)
+    strong = {
+        tid: val
+        for tid, val in base_strong.items()
+        if not _is_touchline_bystander_voter(
+            detections, assignment.tracks[tid], pitch_length_m=pitch_length_m, pitch_width_m=pitch_width_m
+        )
+    }
+    if len(strong) < num_teams * 2:
+        # Fallback if a short synthetic match has too few interior moving voters.
+        strong = base_strong
     if len(strong) < num_teams * 2:
         return {}, {tid: 0.0 for tid in assignment.tracks}, {}
 
@@ -1062,7 +1112,9 @@ def build_report(
         reid=reid,
     )
     report(0.6)
-    teams, quality, kit_colors = _team_assignment(detections, assignment)
+    teams, quality, kit_colors = _team_assignment(
+        detections, assignment, pitch_length_m=pitch_length_m, pitch_width_m=pitch_width_m
+    )
     assignment.team = teams
     assignment.kit_quality = quality
     players = build_tracks(detections, keep, assignment, teams)

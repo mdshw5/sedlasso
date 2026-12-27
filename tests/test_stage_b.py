@@ -395,3 +395,61 @@ def test_a_clean_match_does_not_report_weak_labels() -> None:
 
     assert sum(1 for team in teams.values() if team >= 0) > 0, "no labels to judge"
     assert _weak_labels(teams, quality) == []
+
+
+def test_on_pitch_mask_caps_far_side_sigma_slack() -> None:
+    """Far-side spectators 3-5 m behind the touchline must not enter the mask via large sigma_m."""
+    from soccer_analytics.analysis.projection import PitchDetections, on_pitch_mask
+
+    xy = np.array([[30.0, 20.0], [30.0, 42.0], [30.0, 43.0]], dtype=np.float64)
+    sigma = np.array([0.5, 4.0, 4.0], dtype=np.float64)
+    dets = PitchDetections(
+        frame=np.array([0, 0, 0], dtype=np.int32),
+        time=np.array([0.0, 0.0, 0.0]),
+        xy=xy,
+        sigma_m=sigma,
+        valid=np.ones(3, dtype=bool),
+        height_px=np.full(3, 80.0),
+        box=np.zeros((3, 4)),
+        conf=np.ones(3),
+        kit=np.zeros((3, 12)),
+        det_track=np.full(3, -1, dtype=np.int32),
+        det_index=np.arange(3, dtype=np.int32),
+        aim_xy=np.zeros((1, 2)),
+        camera_xy=np.zeros(2),
+    )
+    keep = on_pitch_mask(dets, 60.0, 40.0)
+    # slack cap is 0.8 + 1.5 = 2.3 m -> y=42.0 survives, y=43.0 (3 m out) is excluded.
+    assert keep.tolist() == [True, True, False]
+
+
+def test_touchline_bystander_voter_excludes_outside_and_stationary_tracks() -> None:
+    from soccer_analytics.analysis.projection import PitchDetections
+    from soccer_analytics.analysis.stage_b import _is_touchline_bystander_voter
+
+    # Track 0: moving interior player; Track 1: outside touchline; Track 2: stationary inside line over 15 s
+    t_vals = np.linspace(0.0, 15.0, 6)
+    xy = np.vstack([
+        np.column_stack([np.linspace(15.0, 35.0, 6), np.full(6, 20.0)]),
+        np.column_stack([np.linspace(15.0, 30.0, 6), np.full(6, 40.2)]),
+        np.column_stack([np.linspace(20.0, 22.0, 6), np.full(6, 10.0)]),
+    ])
+    n = len(xy)
+    dets = PitchDetections(
+        frame=np.arange(n, dtype=np.int32),
+        time=np.tile(t_vals, 3),
+        xy=xy,
+        sigma_m=np.full(n, 0.5),
+        valid=np.ones(n, dtype=bool),
+        height_px=np.full(n, 80.0),
+        box=np.zeros((n, 4)),
+        conf=np.ones(n),
+        kit=np.zeros((n, 12)),
+        det_track=np.full(n, -1, dtype=np.int32),
+        det_index=np.arange(n, dtype=np.int32),
+        aim_xy=np.zeros((n, 2)),
+        camera_xy=np.zeros(2),
+    )
+    assert not _is_touchline_bystander_voter(dets, np.arange(0, 6), pitch_length_m=60.0, pitch_width_m=40.0)
+    assert _is_touchline_bystander_voter(dets, np.arange(6, 12), pitch_length_m=60.0, pitch_width_m=40.0)
+    assert _is_touchline_bystander_voter(dets, np.arange(12, 18), pitch_length_m=60.0, pitch_width_m=40.0)

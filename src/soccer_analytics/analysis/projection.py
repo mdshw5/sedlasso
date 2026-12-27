@@ -34,7 +34,8 @@ from soccer_analytics.geometry.pitch_calibration import (
 # Typical foot-point localization error of a YOLO box bottom edge, in pixels at 1920 wide. Players' feet are not
 # always inside the box tightly (running poses, occlusion), so this is deliberately not 1.
 FOOT_PIXEL_SIGMA = 4.0
-PITCH_MARGIN_M = 1.5  # a player's foot may sit just outside the line; spectators stand well beyond it
+PITCH_MARGIN_M = 0.8  # a player's foot may sit just outside the line; spectators stand well beyond it
+MAX_SIGMA_SLACK_M = 1.5  # cap extra uncertainty slack so far-side spectators 3-5 m out stay excluded
 
 
 @dataclass
@@ -379,6 +380,6 @@ def on_pitch_mask(
     The margin widens with the point's own uncertainty so a far-side player is not dropped by a meter of noise.
     """
     x, y = detections.xy[:, 0], detections.xy[:, 1]
-    slack = margin_m + np.where(np.isfinite(detections.sigma_m), np.minimum(detections.sigma_m, 4.0), 0.0)
+    slack = margin_m + np.where(np.isfinite(detections.sigma_m), np.minimum(detections.sigma_m, MAX_SIGMA_SLACK_M), 0.0)
     inside = (x >= -slack) & (x <= length_m + slack) & (y >= -slack) & (y <= width_m + slack)
     return detections.valid & inside
