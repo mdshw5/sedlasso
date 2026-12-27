@@ -81,7 +81,7 @@ def run_detection(
         raise MissingInput("Register the pitch first - the ball's track has to be projected onto it to be of use.")
     segment = segment if segment is not None else load_segment(segment_dir)
     if poses is None:
-        q, focal = segment_poses(segment)
+        q, focal = segment_poses(segment, pan_model=calibration.pan_axis_model())
     else:
         q, focal = poses
 
