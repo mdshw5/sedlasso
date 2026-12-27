@@ -114,12 +114,22 @@ def _atempo_chain(rate: float) -> str:
 
 
 def encoder_quality_args(encoder: str, *, live: bool = False) -> list[str]:
-    """Quality/rate-control flags for an encoder, shared by the raw-frame and direct-ffmpeg export paths."""
+    """Quality/rate-control flags for an encoder, shared by the raw-frame and direct-ffmpeg export paths.
+
+    Live streams cap bitrate with ``-maxrate``/``-bufsize`` so moving grass at ``cq 23`` cannot spike to
+    18+ Mbps and stall browser MSE buffers; bounded exports/clips remain uncapped for maximum quality.
+    """
     if encoder.endswith("nvenc"):
-        return ["-preset", "p4", "-tune", "ll" if live else "hq", "-rc", "vbr", "-cq", "23"]
+        if live:
+            return ["-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", "28", "-maxrate", "4M", "-bufsize", "2M"]
+        return ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "23"]
     if "265" in encoder or "hevc" in encoder:
-        return ["-preset", "veryfast" if live else "medium", "-crf", "25"]
-    return ["-preset", "veryfast" if live else "medium", "-crf", "20"]
+        if live:
+            return ["-preset", "veryfast", "-crf", "25", "-maxrate", "4M", "-bufsize", "2M"]
+        return ["-preset", "medium", "-crf", "25"]
+    if live:
+        return ["-preset", "veryfast", "-crf", "24", "-maxrate", "4M", "-bufsize", "2M"]
+    return ["-preset", "medium", "-crf", "20"]
 
 
 def direct_sample_fps(rate: float, source_fps: float = 0.0, display_fps: float = DIRECT_DISPLAY_FPS) -> float:
@@ -169,9 +179,9 @@ def _direct_input_args(pieces, *, rate: float, pace: bool, hwaccel: str = "auto"
     command: list[str] = []
     for piece in pieces:
         if pace:
-            # Read the source at the playback speed: ffmpeg then produces the output timeline in real time,
-            # which is what keeps the live stream near the live edge instead of buffering the whole match.
-            command += ["-readrate", f"{float(rate):g}"]
+            # Read the source at the playback speed after a short initial burst so the browser gets a small
+            # playback cushion right away instead of underrunning while waiting for the first paced fragment.
+            command += ["-readrate", f"{float(rate):g}", "-readrate_initial_burst", "1.5"]
         if skip:
             command += ["-skip_frame", skip]
         command += [
@@ -229,7 +239,7 @@ def direct_encoder_command(
     rate = max(0.01, float(rate))
     sample_fps = direct_sample_fps(rate, source_fps, display_fps)
     output_rate = max(1.0, sample_fps * rate)
-    gop = max(1, int(round(output_rate * (1.0 if live else 2.0))))
+    gop = max(1, int(round(output_rate * (0.5 if live else 2.0))))
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     command += _direct_input_args(video_pieces, rate=rate, pace=pace, hwaccel=hwaccel)
@@ -268,7 +278,7 @@ def direct_encoder_command(
     if "265" in encoder or "hevc" in encoder:
         command += ["-tag:v", "hvc1"]
     command += (
-        ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", output]
+        ["-avoid_negative_ts", "make_zero", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", output]
         if live
         else ["-movflags", "+faststart", "-f", "mp4", output]
     )
@@ -924,6 +934,7 @@ def iter_live_chunks(
                 rate=rate,
                 audio=audio,
                 codec=codec,
+                display_fps=min(DIRECT_DISPLAY_FPS, max(15.0, float(fps) * max(1.0, float(rate)))),
             )
             return
     encoder = encoder or pick_encoder(codec)

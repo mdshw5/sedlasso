@@ -1511,7 +1511,7 @@
       const FOOTAGE_VIDEO_FALLBACK_FAILS = 3;
       // A play press waits this long for the footage's first frame before starting the animation anyway - long
       // enough for the encoder's own start-up, short enough that a stream that never starts cannot hold playback.
-      const FOOTAGE_PRIME_TIMEOUT_S = 4.0;
+      const FOOTAGE_PRIME_TIMEOUT_S = 7.0;
 
       function footageEnabled() {
         return Boolean(state.footageBase && state.matchId && state.data);
