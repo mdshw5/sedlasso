@@ -563,6 +563,8 @@ def load_segment(directory: str | Path) -> SegmentData:
     keys = ("time", "ok", "inlier", "step", "focal", "det_frame", "det_box", "det_conf", "det_kit", "det_track")
     parts: dict[str, list] = {k: [] for k in keys}
     offset = 0
+    track_offset = 0
+    prev_track_max = -1
     for index in range(chunks):
         with np.load(chunk_path(directory, index)) as data:
             for key in keys:
@@ -572,7 +574,29 @@ def load_segment(directory: str | Path) -> SegmentData:
                     parts[key].append(np.full(len(data["det_frame"]), -1, dtype=np.int32))
                     continue
                 value = data[key]
-                parts[key].append(value + offset if key == "det_frame" else value)
+                if key == "det_frame":
+                    value = value + offset
+                elif key == "det_track":
+                    # A resumed Stage A run creates a fresh BoT-SORT tracker whose ID counter restarts at 1
+                    # (e.g. 2026-10-17 chunk 55: 39352 -> 1..729). Shift each new epoch past the previous max
+                    # so tracker IDs stay unique across the segment without changing det_row/reid.npz alignment.
+                    valid = value >= 0
+                    if valid.any():
+                        raw_min = int(value[valid].min())
+                        raw_max = int(value[valid].max())
+                        if (
+                            prev_track_max >= 0
+                            and raw_max < prev_track_max * 0.5
+                            and raw_min <= max(10, prev_track_max // 20)
+                        ):
+                            track_offset += prev_track_max + 1
+                            prev_track_max = raw_max
+                        else:
+                            prev_track_max = max(prev_track_max, raw_max)
+                        if track_offset:
+                            value = value.copy()
+                            value[valid] += track_offset
+                parts[key].append(value)
             offset += len(data["time"])
     joined = {k: np.concatenate(v) if v else np.empty(0) for k, v in parts.items()}
     return SegmentData(meta=meta, **joined, directory=directory.resolve())

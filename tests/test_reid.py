@@ -218,3 +218,52 @@ def test_online_tracker_vetoes_cross_botsort_reid_mismatch():
     assert len(_track_people(dets, keep, reid=None).tracks) == 1
     # With ReID, orthogonal prototypes veto the cross-BoT-SORT swap immediately.
     assert len(_track_people(dets, keep, reid=reid).tracks) == 2
+
+
+def test_wildcard_unembedded_fragment_cannot_bridge_mismatched_reid_tracks():
+    from soccer_analytics.analysis.stage_b import _merge_chains, TrackAssignment
+
+    v_a, v_b = _ortho_pair(8)
+    # Chain: 0 (v_a) -> 1 (no ReID) -> 2 (v_b). Pairwise links pass, but _merge_chains must cut at 2.
+    tracks = {
+        0: np.array([0, 1]),
+        1: np.array([2]),
+        2: np.array([3, 4]),
+    }
+    track_id = np.array([0, 0, 1, 2, 2], dtype=np.int32)
+    successor = {0: 1, 1: 2}
+    merged = _merge_chains(
+        tracks,
+        successor,
+        track_id,
+        {},
+        {},
+        protos_head={0: v_a, 1: None, 2: v_b},
+        protos_tail={0: v_a, 1: None, 2: v_b},
+        max_reid_dist=0.22,
+    )
+    assert len(merged.tracks) == 2
+    sizes = sorted(len(v) for v in merged.tracks.values())
+    assert sizes == [2, 3]
+    assert set(merged.tracks[2]) == {3, 4}
+    assert (merged.track_id[[3, 4]] == 2).all()
+
+
+def test_wildcard_unembedded_fragment_still_bridges_matching_reid_tracks():
+    from soccer_analytics.analysis.stage_b import _merge_chains
+
+    v_a, _ = _ortho_pair(8)
+    tracks = {0: np.array([0, 1]), 1: np.array([2]), 2: np.array([3, 4])}
+    track_id = np.array([0, 0, 1, 2, 2], dtype=np.int32)
+    merged = _merge_chains(
+        tracks,
+        {0: 1, 1: 2},
+        track_id,
+        {},
+        {},
+        protos_head={0: v_a, 1: None, 2: v_a},
+        protos_tail={0: v_a, 1: None, 2: v_a},
+        max_reid_dist=0.22,
+    )
+    assert len(merged.tracks) == 1
+    assert len(merged.tracks[0]) == 5

@@ -495,9 +495,19 @@ def _merge_chains(
     track_id: np.ndarray,
     team: dict[int, int],
     kit_quality: dict[int, float],
+    *,
+    protos_head: dict[int, np.ndarray | None] | None = None,
+    protos_tail: dict[int, np.ndarray | None] | None = None,
+    max_reid_dist: float | None = None,
 ) -> TrackAssignment:
+    """Walk successor links and merge chains, cutting across unembedded wildcard bridges that disagree on ReID.
+
+    Pairwise matching can link ``A -> X -> B`` when ``X`` is a short detection without a ReID embedding, even if
+    ``A`` and ``B`` clearly look like different players. Checking each ReID-bearing member's head prototype
+    against the chain's last ReID-bearing tail prototype prevents unembedded fragments from bridging a swap.
+    """
     has_predecessor = set(successor.values())
-    chains: dict[int, list[int]] = {}
+    groups: dict[int, list[int]] = {}
     for head in tracks:
         if head in has_predecessor:
             continue
@@ -507,11 +517,29 @@ def _merge_chains(
             if cursor in members:  # cannot happen with strictly increasing frames; cheap insurance
                 break
             members.append(cursor)
-        chains[head] = members
+        if max_reid_dist is None or protos_head is None or protos_tail is None or len(members) <= 1:
+            groups[head] = members
+            continue
+        cur_group = [members[0]]
+        running_tail = protos_tail.get(members[0])
+        for member in members[1:]:
+            p_head = protos_head.get(member)
+            if running_tail is not None and p_head is not None:
+                reid_dist = float(1.0 - np.clip(float(np.dot(running_tail, p_head)), -1.0, 1.0))
+                if reid_dist > max_reid_dist:
+                    groups[cur_group[0]] = cur_group
+                    cur_group = [member]
+                    running_tail = protos_tail.get(member)
+                    continue
+            cur_group.append(member)
+            member_tail = protos_tail.get(member)
+            if member_tail is not None:
+                running_tail = member_tail
+        groups[cur_group[0]] = cur_group
 
     out_ids = track_id.copy()
     merged_tracks: dict[int, np.ndarray] = {}
-    for head, members in chains.items():
+    for head, members in groups.items():
         merged_tracks[head] = np.concatenate([tracks[member] for member in members]) if len(members) > 1 else tracks[head]
         for member in members[1:]:
             out_ids[track_id == member] = head
@@ -528,9 +556,9 @@ def _stitch_tracks(
     both sides have prototypes in ``reid``, else torso kit color). Which valid joins are taken is decided globally
     via minimum-weight bipartite matching (see :func:`_join_fragments`).
 
-    When ``reid`` is provided, a second high-precision pass connects longer gaps (``6-25 s``) strictly for pairs
+    When ``reid`` is provided, a second high-precision pass connects longer gaps (``6-12 s``) strictly for pairs
     where both chains carry OSNet prototypes, clear the tight ``STITCH_LONG_MAX_REID_DISTANCE`` gate, satisfy the
-    sprint envelope, do not overlap in time, and do not contradict kit color.
+    sprint envelope and ``STITCH_LONG_MAX_DISTANCE_M`` cap, do not overlap in time, and do not contradict kit color.
     """
     tracks = {track_id: np.sort(rows) for track_id, rows in assignment.tracks.items()}
     if len(tracks) < 2:
@@ -546,7 +574,7 @@ def _stitch_tracks(
         limit_gap: int,
         require_reid: bool,
         max_reid_dist: float,
-    ) -> dict[int, int]:
+    ) -> tuple[dict[int, int], dict[int, np.ndarray | None], dict[int, np.ndarray | None]]:
         ids = np.array(sorted(cur_tracks), dtype=np.int64)
         last_frame = np.array([int(detections.frame[cur_tracks[t][-1]]) for t in ids])
         first_frame = np.array([int(detections.frame[cur_tracks[t][0]]) for t in ids])
@@ -612,17 +640,26 @@ def _stitch_tracks(
                 if not np.isfinite(pair_cost):
                     continue
                 cost[(before_id, after_id)] = pair_cost
-        return _join_fragments(cost, [int(t) for t in ids])
+        return _join_fragments(cost, [int(t) for t in ids]), protos_head, protos_tail
 
-    successor = _run_pass(
+    successor, protos_head, protos_tail = _run_pass(
         tracks, min_gap=1, limit_gap=max_gap, require_reid=False, max_reid_dist=STITCH_MAX_REID_DISTANCE
     )
-    merged = _merge_chains(tracks, successor, assignment.track_id, assignment.team, assignment.kit_quality)
+    merged = _merge_chains(
+        tracks,
+        successor,
+        assignment.track_id,
+        assignment.team,
+        assignment.kit_quality,
+        protos_head=protos_head if reid is not None else None,
+        protos_tail=protos_tail if reid is not None else None,
+        max_reid_dist=STITCH_MAX_REID_DISTANCE if reid is not None else None,
+    )
 
     if reid is not None and len(merged.tracks) >= 2:
         max_long_gap = max(max_gap + 1, int(round(STITCH_LONG_MAX_GAP_S * rate)))
         long_tracks = {tid: np.sort(rows) for tid, rows in merged.tracks.items()}
-        long_successor = _run_pass(
+        long_successor, long_head, long_tail = _run_pass(
             long_tracks,
             min_gap=1,
             limit_gap=max_long_gap,
@@ -630,7 +667,16 @@ def _stitch_tracks(
             max_reid_dist=STITCH_LONG_MAX_REID_DISTANCE,
         )
         if long_successor:
-            merged = _merge_chains(long_tracks, long_successor, merged.track_id, merged.team, merged.kit_quality)
+            merged = _merge_chains(
+                long_tracks,
+                long_successor,
+                merged.track_id,
+                merged.team,
+                merged.kit_quality,
+                protos_head=long_head,
+                protos_tail=long_tail,
+                max_reid_dist=STITCH_LONG_MAX_REID_DISTANCE,
+            )
     return merged
 
 

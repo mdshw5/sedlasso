@@ -325,3 +325,37 @@ def test_load_segment_repoints_a_video_path_after_the_footage_tree_moved(tmp_pat
     stored = str(tmp_path / "gone" / "raw_clip.MP4")
     _write_segment(segment, stored)
     assert load_segment(segment).meta["video"] == stored
+
+
+def test_load_segment_offsets_botsort_ids_across_resumed_chunk_reset(tmp_path: Path) -> None:
+    """A resumed Stage A run resets BoT-SORT's counter to 1; load_segment must keep IDs unique across epochs."""
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    (seg / "meta.json").write_text(json.dumps({"video": "", "width": 1920, "height": 1080}))
+
+    def write_chunk(idx: int, track_ids: list[int]) -> None:
+        n = len(track_ids)
+        np.savez(
+            seg / f"chunk_{idx:05d}.npz",
+            time=np.array([float(idx)], dtype=np.float64),
+            ok=np.array([True]),
+            inlier=np.array([1.0], dtype=np.float32),
+            step=np.eye(3, dtype=np.float64).reshape(1, 3, 3),
+            focal=np.array([1.0], dtype=np.float32),
+            det_frame=np.zeros(n, dtype=np.int32),
+            det_box=np.zeros((n, 4), dtype=np.float32),
+            det_conf=np.ones(n, dtype=np.float32),
+            det_kit=np.zeros((n, 12), dtype=np.float32),
+            det_track=np.asarray(track_ids, dtype=np.int32),
+        )
+
+    write_chunk(0, [1, 500, 1000])
+    # Slight dip without reset (no ID near 1): must NOT shift
+    write_chunk(1, [400, 800, 950])
+    # Real reset after resume (counter restarted at 1): shifts past 1000 (+1001)
+    write_chunk(2, [1, 20, -1])
+    # Continuation of epoch 2 (grows normally): keeps +1001 shift without double-shifting
+    write_chunk(3, [15, 40])
+
+    data = load_segment(seg)
+    assert data.det_track.tolist() == [1, 500, 1000, 400, 800, 950, 1002, 1021, -1, 1016, 1041]
