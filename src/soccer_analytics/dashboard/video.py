@@ -690,6 +690,11 @@ def iter_direct_live_chunks(
     # GPU. A driver that cannot open the stream falls back to the copied-frame path before any byte is sent.
     candidates = ["cuda", "auto"] if chosen.endswith("nvenc") else ["auto"]
     last_error = "the direct encoder produced no output"
+    # ffmpeg's -readrate 1 throttles 4K60 HEVC to ~0.47x realtime (10.6s for 5s of video), whereas unpaced
+    # NVENC runs at ~1.77x realtime. Pace in Python by counting completed ``moof`` fragments instead: burst the
+    # first 2 seconds for an instant playback cushion, then deliver 1.0s fragments at 1.0x wall-clock speed.
+    burst_s = 2.0
+    frag_s = 1.0
     for hwaccel in candidates:
         command = direct_encoder_command(
             pieces,
@@ -701,18 +706,34 @@ def iter_direct_live_chunks(
             codec=codec,
             source_fps=_direct_source_fps(match),
             audio_pieces=resolved_audio,
-            pace=pace,
+            pace=False,
             hwaccel=hwaccel,
         )
         process = _direct_process(command)
         stderr = _StderrTail(process.stderr)
         produced = 0
         stopped = False
+        moofs = 0
+        box_buf = bytearray()
+        box_skip = 0
+        pace_origin: float | None = None
         try:
             while True:
                 if control is not None and control.stopped:
                     stopped = True
                     break
+                if pace and pace_origin is not None and moofs > 0:
+                    deadline = pace_origin + max(0.0, moofs * frag_s - burst_s)
+                    while True:
+                        if control is not None and control.stopped:
+                            stopped = True
+                            break
+                        wait_s = deadline - time.monotonic()
+                        if wait_s <= 0:
+                            break
+                        time.sleep(min(0.1, wait_s))
+                    if stopped:
+                        break
                 ready, _, _ = select.select([process.stdout], [], [], 0.5)
                 if not ready:
                     if process.poll() is not None:
@@ -721,6 +742,30 @@ def iter_direct_live_chunks(
                 chunk = os.read(process.stdout.fileno(), _CHUNK_BYTES)
                 if not chunk:
                     break
+                if pace:
+                    # Lightweight top-level ISO BMFF box walker that ignores payloads without buffering them.
+                    data = memoryview(chunk)
+                    offset = 0
+                    while offset < len(data):
+                        if box_skip > 0:
+                            take = min(box_skip, len(data) - offset)
+                            box_skip -= take
+                            offset += take
+                            continue
+                        need = 8 - len(box_buf)
+                        take = min(need, len(data) - offset)
+                        box_buf.extend(data[offset : offset + take])
+                        offset += take
+                        if len(box_buf) == 8:
+                            size = int.from_bytes(box_buf[0:4], "big")
+                            btype = bytes(box_buf[4:8])
+                            box_buf.clear()
+                            if btype == b"moof":
+                                moofs += 1
+                                if pace_origin is None:
+                                    pace_origin = time.monotonic()
+                            if size >= 8:
+                                box_skip = size - 8
                 produced += len(chunk)
                 yield chunk
         finally:

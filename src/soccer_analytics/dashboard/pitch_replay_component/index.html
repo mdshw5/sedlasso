@@ -1906,21 +1906,9 @@
             restartFootage();
             return;
           }
-          if (!state.footageSync) return; // streaming, uncoupled: nothing corrects it
-          if (state.footageMode === 'mjpeg') return; // an <img> reports no position: nothing to measure
-          if (state.footageAwaitingFirstFrame || footageVideo.readyState < 2) return; // no clock yet: nothing to compare
-          // The animation's clock is the truth - and the video element reports where the footage actually is
-          // (its own timeline started at ``footageOpenStrip``), so the comparison is a measurement, not a model.
-          // Restart when they have visibly parted, at most once per minimum interval - a render slower than the
-          // asked-for rate would otherwise loop on restarts.
-          const displayed = state.footageOpenStrip + footageVideo.currentTime * state.footageRate;
-          const drift = Math.abs(state.time - displayed);
-          if (
-            drift > FOOTAGE_DRIFT_TOLERANCE_S &&
-            performance.now() - state.footageLastRestartAt >= FOOTAGE_MIN_RESTART_INTERVAL_MS
-          ) {
-            restartFootage();
-          }
+          // In video mode, tick() locks state.time directly to footageVideo.currentTime so the pitch never
+          // drifts ahead of the video or kills a healthy stream with a restart loop. Explicit seeks, speed
+          // changes, overlay toggles, and Resync still call restartFootage() directly.
         } else {
           closeFootageStream();
           scheduleStill();
@@ -1964,7 +1952,21 @@
         if (!lastTimestamp) lastTimestamp = timestamp;
         const dt = (timestamp - lastTimestamp) / 1000;
         lastTimestamp = timestamp;
-        state.time += dt * state.speed;
+        // When a synced <video> stream is playing, its hardware audio/video clock is the single source of truth:
+        // locking the pitch animation to it guarantees zero drift and avoids spurious stream restarts if a frame
+        // stalls briefly while buffering.
+        const videoDriving =
+          state.footageMode === 'video' &&
+          state.footageSync &&
+          state.footageKind === 'stream' &&
+          !state.footageAwaitingFirstFrame &&
+          footageVideo.readyState >= 2 &&
+          !footageVideo.paused;
+        if (videoDriving) {
+          state.time = state.footageOpenStrip + footageVideo.currentTime * state.footageRate;
+        } else {
+          state.time += dt * state.speed;
+        }
         if (state.time >= state.data.duration_s) {
           if (state.loop) {
             state.time = 0;
