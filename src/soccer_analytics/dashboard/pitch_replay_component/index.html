@@ -100,23 +100,37 @@
         background: #05240f;
         line-height: 0;
       }
+      #footage-stage {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        border-radius: 6px;
+        background: #000;
+        overflow: hidden;
+      }
       #footage {
         display: block;
         width: 100%;
-        aspect-ratio: 16 / 9;
+        height: 100%;
         object-fit: contain;
-        border-radius: 6px;
         background: #000;
       }
-      /* The live stream's element: the pane gives it the same box the still has, so switching between them
-         does not move the layout. */
+      /* The live stream's element: stacked over the still inside #footage-stage so it stays rendered (never
+         display:none, which makes Safari throttle MSE decoding) and fades in on frame 1 with zero layout shift. */
       #footage-video {
+        position: absolute;
+        inset: 0;
         display: block;
         width: 100%;
-        aspect-ratio: 16 / 9;
+        height: 100%;
         object-fit: contain;
-        border-radius: 6px;
         background: #000;
+        opacity: 0;
+        pointer-events: none;
+      }
+      #footage-video.live {
+        opacity: 1;
+        pointer-events: auto;
       }
       #footage-empty {
         border: 1px dashed #374151;
@@ -327,8 +341,10 @@
         </div>
       </div>
       <div id="footage-pane">
-        <video id="footage-video" muted playsinline style="display: none"></video>
-        <img id="footage" alt="annotated match footage" style="display: none" />
+        <div id="footage-stage" style="display: none">
+          <img id="footage" alt="annotated match footage" />
+          <video id="footage-video" muted playsinline></video>
+        </div>
         <div id="footage-empty">
           The annotated match stream is not configured. Start it with
           <b>python scripts/run_match_stream.py --port 8510</b> and it will play here in step with the animation:
@@ -429,7 +445,9 @@
       }
 
       function mediaSourceCtor() {
-        return window.ManagedMediaSource || window.MediaSource || null;
+        // Prefer standard MediaSource (macOS/iPadOS Safari) over ManagedMediaSource (iOS Safari): macOS
+        // Safari also exposes ManagedMediaSource, which aggressively fires endstreaming for battery saving.
+        return window.MediaSource || window.ManagedMediaSource || null;
       }
 
       function shouldUseMse() {
@@ -481,6 +499,8 @@
         footageMode: !webkitFamily() || mediaSourceCtor() ? 'video' : 'mjpeg',
         footageVideoFails: 0, // video-element errors since the last decoded frame; a few flip the mode
         footageMse: null, // active {gen, abort, objectUrl, mediaSource, sourceBuffer} when streaming via MSE
+        footageRestarts: 0, // diagnostic counter shown when debug overlay is toggled on
+        footageLastError: '',
         footageSeq: 0, // cache-buster per stream start
         footageToken: '', // identifies the live stream to the server's /stop endpoint
         footageSound: false, // the stream's audio: off until asked for (browsers block sound otherwise)
@@ -527,6 +547,7 @@
       const eventMenuDelete = document.getElementById('event-menu-delete');
       const pitchPane = document.getElementById('pitch-pane');
       const footagePane = document.getElementById('footage-pane');
+      const footageStage = document.getElementById('footage-stage');
       const wideBtn = document.getElementById('wide');
       let footage = document.getElementById('footage');
       const footageVideo = document.getElementById('footage-video');
@@ -1662,18 +1683,10 @@
         const isCurrent = () => state.footageMse === mse;
 
         // ManagedMediaSource (iOS 17.1+ Safari) requires disableRemotePlayback before assigning src.
+        // Do NOT gate pump() on endstreaming: our stream is a continuous live fetch (not CDN segments), so
+        // blocking appendBuffer() on endstreaming starves the player while reader.read() piles up in memory.
         if (window.ManagedMediaSource && MSE === window.ManagedMediaSource) {
           footageVideo.disableRemotePlayback = true;
-        }
-        let streamingAllowed = true;
-        if (typeof mediaSource.addEventListener === 'function') {
-          mediaSource.addEventListener('startstreaming', () => {
-            streamingAllowed = true;
-            if (mse.pump) mse.pump();
-          });
-          mediaSource.addEventListener('endstreaming', () => {
-            streamingAllowed = false;
-          });
         }
 
         footageVideo.muted = !state.footageSound;
@@ -1694,16 +1707,19 @@
               response = await fetch(url, {signal: abort.signal});
             } catch (err) {
               if (!isCurrent() || (err && err.name === 'AbortError')) return;
+              state.footageLastError = `fetch: ${err && err.message ? err.message : err}`;
               onFootageError({target: footageVideo});
               return;
             }
             if (!isCurrent()) return;
             if (!response.ok || !response.body) {
+              state.footageLastError = `http ${response.status}`;
               onFootageError({target: footageVideo});
               return;
             }
             const mime = pickMseMime(MSE, response.headers.get('X-Stream-Codecs'));
             if (!mime) {
+              state.footageLastError = `unsupported codec ${response.headers.get('X-Stream-Codecs') || ''}`;
               closeMseVideo();
               onFootageError({target: footageVideo});
               return;
@@ -1711,8 +1727,9 @@
             let sourceBuffer;
             try {
               sourceBuffer = mediaSource.addSourceBuffer(mime);
-            } catch {
+            } catch (err) {
               if (!isCurrent()) return;
+              state.footageLastError = `addSourceBuffer: ${err && err.message ? err.message : err}`;
               closeMseVideo();
               onFootageError({target: footageVideo});
               return;
@@ -1721,7 +1738,7 @@
             const queue = [];
             let ended = false;
             const pump = () => {
-              if (!isCurrent() || sourceBuffer.updating || !streamingAllowed) return;
+              if (!isCurrent() || sourceBuffer.updating) return;
               if (!queue.length) {
                 if (ended && mediaSource.readyState === 'open') {
                   try {
@@ -1747,9 +1764,11 @@
                   try {
                     sourceBuffer.remove(sourceBuffer.buffered.start(0), endEvict);
                   } catch {
+                    state.footageLastError = 'quota evict failed';
                     onFootageError({target: footageVideo});
                   }
                 } else {
+                  state.footageLastError = `append: ${err && err.message ? err.message : err}`;
                   if (isCurrent()) onFootageError({target: footageVideo});
                 }
               }
@@ -1778,6 +1797,7 @@
               }
             } catch (err) {
               if (!isCurrent() || (err && err.name === 'AbortError')) return;
+              state.footageLastError = `read: ${err && err.message ? err.message : err}`;
               onFootageError({target: footageVideo});
             }
           },
@@ -1804,24 +1824,25 @@
 
       function closeLiveVideo() {
         state.footageAwaitingFirstFrame = false;
-        closeMseVideo();
+        // Detach src from <video> BEFORE revoking the MediaSource blob URL so Safari does not fire an
+        // asynchronous media error against a revoked URL and trigger a spurious retry timer.
+        footageVideo.pause();
         footageVideo.removeAttribute('src');
         footageVideo.load(); // aborts the fetch in the browser, not only in the pane
-        footageVideo.style.display = 'none';
+        closeMseVideo();
+        footageVideo.classList.remove('live');
       }
 
       function renderFootageVisibility() {
-        // The pane shows exactly one of: the live video (playing and ready), the still (paused or before the
-        // stream's first frame), the MJPEG stream, or the "not configured" note. In the MJPEG mode one <img>
-        // carries both the stream and the still - only the video element goes unused.
+        // The pane shows the still underneath and fades the live <video> over it once frame 1 is decoded.
+        // Keeping #footage-video display:block avoids WebKit throttling decode on display:none elements.
         const enabled = footageEnabled();
+        footageStage.style.display = enabled ? 'block' : 'none';
         if (state.footageMode === 'mjpeg') {
-          footageVideo.style.display = 'none';
-          footage.style.display = enabled ? 'block' : 'none';
+          footageVideo.classList.remove('live');
         } else {
           const live = enabled && state.playing && state.footageKind === 'stream' && footageVideo.readyState >= 2;
-          footageVideo.style.display = live ? 'block' : 'none';
-          footage.style.display = enabled && !live ? 'block' : 'none';
+          footageVideo.classList.toggle('live', live);
         }
         footageEmpty.style.display = enabled ? 'none' : 'block';
         resyncFootageBtn.disabled = !enabled;
@@ -1842,6 +1863,8 @@
       }
 
       function closeFootageStream() {
+        clearTimeout(state.footageRetryTimer);
+        state.footageRetryTimer = null;
         stopFootageStream();
         if (state.footageKind === 'stream') {
           state.footageKind = '';
@@ -1854,9 +1877,12 @@
         // Seeking the pane means reopening it - a stream is never seeked, it is replaced at the animation's
         // second - so every path that moves the animation ends here.
         if (!footageEnabled()) return;
+        clearTimeout(state.footageRetryTimer);
+        state.footageRetryTimer = null;
         stopFootageStream();
         state.footageLastRestartAt = performance.now();
         if (state.playing) {
+          state.footageRestarts += 1;
           state.footageToken = newFootageToken();
           state.footageKind = 'stream';
           state.footageOpenStrip = state.time;
@@ -1915,57 +1941,91 @@
         }
       }
 
+      function footageDebugSuffix() {
+        if (!state.footageOverlays.debug) return '';
+        const mseCtor = mediaSourceCtor();
+        const transport =
+          state.footageMode === 'mjpeg'
+            ? 'mjpeg'
+            : shouldUseMse()
+              ? window.MediaSource && mseCtor === window.MediaSource
+                ? 'MSE'
+                : 'ManagedMSE'
+              : 'native';
+        const q = footageVideo.getVideoPlaybackQuality ? footageVideo.getVideoPlaybackQuality() : {};
+        let bufAhead = 0;
+        if (footageVideo.buffered && footageVideo.buffered.length) {
+          bufAhead = Math.max(0, footageVideo.buffered.end(footageVideo.buffered.length - 1) - footageVideo.currentTime);
+        }
+        const err = state.footageLastError ? ` err=${state.footageLastError}` : '';
+        return (
+          ` [${transport} rs=${footageVideo.readyState} buf=${bufAhead.toFixed(1)}s` +
+          ` vt=${footageVideo.currentTime.toFixed(1)}s drop=${q.droppedVideoFrames || 0}/${q.totalVideoFrames || 0}` +
+          ` fails=${state.footageVideoFails} starts=${state.footageRestarts}${err}]`
+        );
+      }
+
       function showFootage() {
         renderFootageVisibility();
         if (!footageEnabled()) {
           footageNote.textContent = '';
           return;
         }
+        const dbg = footageDebugSuffix();
         if (state.footageError) {
-          footageNote.textContent = 'Could not load the footage - is the stream server running?';
+          footageNote.textContent = 'Could not load the footage - is the stream server running?' + dbg;
           return;
         }
         if (state.footageRetrying) {
-          footageNote.textContent = 'Footage busy on restart - retrying...';
+          footageNote.textContent = 'Footage busy on restart - retrying...' + dbg;
           return;
         }
         if (state.playbackPending) {
-          footageNote.textContent = 'Starting the footage stream - the animation will follow its first frame.';
+          footageNote.textContent = 'Starting the footage stream - the animation will follow its first frame.' + dbg;
           return;
         }
         if (state.footageMode === 'mjpeg') {
           // Honest about the trade: this stream plays everywhere, but it is the server's own frame rate and
           // has no sound - the encoded stream is what carries both, and this browser will not play it.
-          footageNote.textContent = state.footageSync
-            ? 'This browser gets the MJPEG footage stream (no audio - it will not play the encoded stream): a still while paused, motion while playing.'
-            : 'Sync is off, so the MJPEG footage (no audio) streams on its own and is not restarted when the animation moves.';
+          footageNote.textContent =
+            (state.footageSync
+              ? 'This browser gets the MJPEG footage stream (no audio - it will not play the encoded stream): a still while paused, motion while playing.'
+              : 'Sync is off, so the MJPEG footage (no audio) streams on its own and is not restarted when the animation moves.') +
+            dbg;
           return;
         }
-        footageNote.textContent = state.footageSync
-          ? 'Annotated footage in step with the animation: a still while paused, full-motion video while playing.'
-          : 'Sync is off, so the footage streams on its own and is not restarted when the animation moves.';
+        footageNote.textContent =
+          (state.footageSync
+            ? 'Annotated footage in step with the animation: a still while paused, full-motion video while playing.'
+            : 'Sync is off, so the footage streams on its own and is not restarted when the animation moves.') + dbg;
       }
 
       let lastTimestamp = 0;
+      let lastDebugNoteAt = 0;
       function tick(timestamp) {
         if (!state.playing) return;
         if (!lastTimestamp) lastTimestamp = timestamp;
         const dt = (timestamp - lastTimestamp) / 1000;
         lastTimestamp = timestamp;
-        // When a synced <video> stream is playing, its hardware audio/video clock is the single source of truth:
-        // locking the pitch animation to it guarantees zero drift and avoids spurious stream restarts if a frame
-        // stalls briefly while buffering.
-        const videoDriving =
+        // When a synced <video> stream is active, its hardware audio/video clock is the single source of truth:
+        // locking the pitch animation to it guarantees zero drift, and holding state.time during any brief
+        // buffering pause prevents the pitch from racing ahead and then snapping backwards when video resumes.
+        const syncedVideo =
           state.footageMode === 'video' &&
           state.footageSync &&
           state.footageKind === 'stream' &&
-          !state.footageAwaitingFirstFrame &&
-          footageVideo.readyState >= 2 &&
-          !footageVideo.paused;
-        if (videoDriving) {
-          state.time = state.footageOpenStrip + footageVideo.currentTime * state.footageRate;
+          !state.footageError &&
+          !state.footageAwaitingFirstFrame;
+        if (syncedVideo) {
+          if (footageVideo.readyState >= 2) {
+            state.time = state.footageOpenStrip + footageVideo.currentTime * state.footageRate;
+          }
         } else {
           state.time += dt * state.speed;
+        }
+        if (state.footageOverlays.debug && timestamp - lastDebugNoteAt >= 500) {
+          lastDebugNoteAt = timestamp;
+          showFootage();
         }
         if (state.time >= state.data.duration_s) {
           if (state.loop) {
@@ -2064,8 +2124,8 @@
           state.time = Math.min(state.data.duration_s, Math.max(0, state.pendingSeek));
           state.pendingSeek = null;
           draw();
-          setPlaying(true);
-          restartFootage();
+          if (state.playing) restartFootage();
+          else setPlaying(true);
         } else if (attackChanged) {
           restartFootage();
         }
@@ -2251,6 +2311,13 @@
       }
       function onFootageError(event) {
         if (!footageEnabled()) return;
+        // Ignore late errors emitted by a <video> element we already paused/closed/detached.
+        if (event && event.target === footageVideo && (!state.playing || state.footageKind !== 'stream')) {
+          return;
+        }
+        if (event && event.target === footageVideo && footageVideo.error && !state.footageLastError) {
+          state.footageLastError = `media(${footageVideo.error.code})`;
+        }
         // The encoded stream can fail where the still (a plain JPEG from the same server) cannot: a browser
         // whose media stack refuses the endless fragmented MP4 keeps erroring, and retrying the same format
         // would never succeed. A few video errors are enough to drop to the MJPEG stream for the rest of the
@@ -2311,15 +2378,15 @@
       bindFootage(footage);
       footageVideo.addEventListener('error', onFootageError);
       footageVideo.addEventListener('loadeddata', () => {
-        // The stream's first frame is decoded: its timeline is real now, and the still gives way to it. The
-        // stream's zero is re-anchored to the animation's current second here, because an encoder takes a
-        // second or two to start: a model anchored at the *request* would read as permanently behind (the
-        // stream cannot skip ahead to recoup it) and trip the drift restart on a stream that is in step.
-        state.footageOpenStrip = state.time;
+        // The stream's first frame is decoded: its timeline is real now, and the still gives way to it.
+        clearTimeout(state.footageRetryTimer);
+        state.footageRetryTimer = null;
+        state.footageOpenStrip = state.time - footageVideo.currentTime * state.footageRate;
         state.footageAwaitingFirstFrame = false;
         state.footageRetry = 0;
         state.footageRetrying = false;
         state.footageError = false;
+        state.footageLastError = '';
         state.footageVideoFails = 0; // a frame played: this browser can take the encoded stream
         releasePlayback(); // the animation, if it was waiting, starts now - on the anchored second
         showFootage();
@@ -2396,8 +2463,8 @@
           if (state.data) {
             state.time = Math.min(state.data.duration_s, Math.max(0, seekTo));
             draw();
-            setPlaying(true);
-            restartFootage(); // a seek must land the footage now, not on the next drift check
+            if (state.playing) restartFootage(); // already playing: jump the active stream once
+            else setPlaying(true); // paused -> playing opens the stream once via syncFootage()
           } else {
             state.pendingSeek = seekTo; // the payload is still loading; the seek lands when it arrives
           }

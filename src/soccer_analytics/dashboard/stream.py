@@ -1863,7 +1863,7 @@ class MatchStreamHandler(BaseHTTPRequestHandler):
                 "const src=v.getAttribute('src');"
                 "const ua=navigator.userAgent||'';"
                 "const isWK=/Safari\\//.test(ua)&&!/Chrome\\/|Chromium\\/|Edg\\/|OPR\\//.test(ua);"
-                "const MSE=window.ManagedMediaSource||window.MediaSource||null;"
+                "const MSE=window.MediaSource||window.ManagedMediaSource||null;"
                 "const ac=new AbortController();"
                 "if(isWK&&MSE){"
                 "v.removeAttribute('src');if(window.ManagedMediaSource&&MSE===window.ManagedMediaSource)v.disableRemotePlayback=true;"
