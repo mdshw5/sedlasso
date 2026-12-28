@@ -184,6 +184,76 @@ def intersect_ground(position: np.ndarray, rays: np.ndarray) -> tuple[np.ndarray
     return hit, valid
 
 
+def camera_fov_polygons(
+    calibration: PitchCalibration,
+    q: np.ndarray,
+    focal: np.ndarray,
+    *,
+    pitch_length_m: float,
+    pitch_width_m: float,
+    stride: int = 1,
+    max_range_m: float | None = None,
+) -> tuple[np.ndarray, int]:
+    """Project the camera's 4 frame corners onto the pitch ground plane for every ``stride``-th frame.
+
+    Returns ``(polygons, stride)`` where ``polygons`` has shape ``(M, 4, 2)`` in ``float32`` pitch meters ordered
+    ``[bottom-left, bottom-right, top-right, top-left]``. Rays that hit above the horizon or beyond
+    ``max_range_m`` are clamped cleanly along their exact horizontal azimuth at ``max_range_m`` so the FOV quad
+    stays convex, finite, and tracks real zoom changes smoothly.
+    """
+    n_frames = min(len(q), len(focal))
+    step = max(1, int(stride))
+    if n_frames <= 0:
+        return np.empty((0, 4, 2), dtype=np.float32), step
+
+    indices = np.arange(0, n_frames, step, dtype=int)
+    if calibration.drift is not None:
+        q_corr = np.empty((len(indices), 3, 3), dtype=np.float64)
+        f_corr = np.empty(len(indices), dtype=np.float64)
+        for out_i, frame in enumerate(indices):
+            q_f, f_f = calibration.corrected_frame(q[frame], float(focal[frame]), float(frame))
+            q_corr[out_i] = q_f
+            f_corr[out_i] = f_f
+    else:
+        q_corr = np.asarray(q[indices], dtype=np.float64)
+        f_corr = np.asarray(focal[indices], dtype=np.float64)
+
+    aspect = float(calibration.aspect)
+    fx = np.maximum(1e-4, f_corr * float(calibration.focal_scale))  # (M,)
+    # Normalized frame corners relative to principal point (0.5, 0.5 * aspect): BL, BR, TR, TL.
+    du = np.array([-0.5, 0.5, 0.5, -0.5], dtype=np.float64)  # (4,)
+    dv = np.array([0.5 * aspect, 0.5 * aspect, -0.5 * aspect, -0.5 * aspect], dtype=np.float64)  # (4,)
+
+    cam_rays = np.empty((len(indices), 4, 3), dtype=np.float64)
+    cam_rays[:, :, 0] = du[None, :] / fx[:, None]
+    cam_rays[:, :, 1] = dv[None, :] / fx[:, None]
+    cam_rays[:, :, 2] = 1.0
+    cam_rays /= np.linalg.norm(cam_rays, axis=2, keepdims=True)
+
+    # Rotate camera-frame rays into world/pitch coordinates: world = (base_rotation @ q_i) @ cam_ray.
+    rot = np.einsum("ij,mjk->mik", calibration.base_rotation, q_corr)  # (M, 3, 3)
+    world_rays = np.einsum("mij,mcj->mci", rot, cam_rays)  # (M, 4, 3)
+
+    pos = np.asarray(calibration.position, dtype=np.float64)
+    cam_z = max(0.1, float(pos[2]))
+    cap = float(max_range_m) if max_range_m is not None else float(np.hypot(pitch_length_m, pitch_width_m)) * 1.15
+
+    dx = world_rays[:, :, 0]
+    dy = world_rays[:, :, 1]
+    dz = world_rays[:, :, 2]
+    horiz = np.hypot(dx, dy)
+    down = dz < -1e-6
+    t_ground = np.where(down, -cam_z / np.where(down, dz, -1.0), np.inf)
+    r_ground = t_ground * horiz
+    dist = np.where(down & (r_ground <= cap), r_ground, cap)
+
+    safe_horiz = np.maximum(horiz, 1e-6)
+    out = np.empty((len(indices), 4, 2), dtype=np.float32)
+    out[:, :, 0] = (pos[0] + dist * (dx / safe_horiz)).astype(np.float32)
+    out[:, :, 1] = (pos[1] + dist * (dy / safe_horiz)).astype(np.float32)
+    return out, step
+
+
 def _rodrigues(vector: np.ndarray) -> np.ndarray:
     return cv2.Rodrigues(np.asarray(vector, dtype=np.float64).reshape(3, 1))[0]
 

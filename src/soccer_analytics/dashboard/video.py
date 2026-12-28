@@ -693,7 +693,7 @@ def iter_direct_live_chunks(
     # ffmpeg's -readrate 1 throttles 4K60 HEVC to ~0.47x realtime (10.6s for 5s of video), whereas unpaced
     # NVENC runs at ~1.77x realtime. Pace in Python by counting completed ``moof`` fragments instead: burst the
     # first 2 seconds for an instant playback cushion, then deliver 1.0s fragments at 1.0x wall-clock speed.
-    burst_s = 2.0
+    burst_s = 3.0
     frag_s = 1.0
     for hwaccel in candidates:
         command = direct_encoder_command(

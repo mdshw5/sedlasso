@@ -97,7 +97,9 @@
       }
       #stage {
         border: 1px solid #374151;
-        background: #05240f;
+        border-radius: 6px;
+        background: #071910;
+        overflow: hidden;
         line-height: 0;
       }
       #footage-stage {
@@ -297,6 +299,8 @@
       </select>
       <label class="toggle"><input id="loop" type="checkbox" /> loop</label>
       <label class="toggle"><input id="trails" type="checkbox" checked /> trails</label>
+      <label class="toggle" title="Project the camera's real-time field of view onto the pitch"
+        ><input id="fov" type="checkbox" checked /> FOV</label>
       <label class="toggle" title="Keep the footage on the same second of the match as the animation"
         ><input id="sync" type="checkbox" checked /> sync footage</label>
       <label class="toggle" title="Match audio (the footage starts muted: browsers block sound until asked)"
@@ -463,6 +467,11 @@
         speed: 1,
         loop: false,
         trails: true,
+        showFov: true,
+        cameraFovKey: '',
+        cameraFov: null, // decoded {stride, count, data: Float32Array}
+        markingsKey: '',
+        markings: null, // format-specific pitch markings from Python
         heat: 'off',
         selected: null,
         heatCanvas: null,
@@ -674,8 +683,42 @@
         };
       }
 
+      function defaultMarkings() {
+        return {
+          goal_width_m: 7.32,
+          goal_area_width_m: 18.32,
+          goal_area_depth_m: 5.5,
+          penalty_area_width_m: 40.32,
+          penalty_area_depth_m: 16.5,
+          penalty_spot_distance_m: 11.0,
+          center_circle_radius_m: 9.15,
+          penalty_arc_radius_m: 9.15,
+          has_goal_area: true,
+          has_center_circle: true,
+          has_penalty_arc: true,
+        };
+      }
+
+      function decodeCameraFov(payload) {
+        if (!payload || !payload.polygons || !payload.count) return null;
+        try {
+          const bin = atob(payload.polygons);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return {
+            stride: Math.max(1, Number(payload.stride) || 1),
+            count: Number(payload.count),
+            data: new Float32Array(bytes.buffer),
+          };
+        } catch {
+          return null;
+        }
+      }
+
       function buildPitchCanvas() {
         const pitch = state.data.pitch;
+        const [L, W] = pitch;
+        const m = state.markings || defaultMarkings();
         const g = geometry();
         const dpr = window.devicePixelRatio || 1;
         const layer = document.createElement('canvas');
@@ -684,59 +727,143 @@
         const c = layer.getContext('2d');
         c.scale(dpr, dpr);
         const s = g.scale;
+
+        // Deep stadium apron background.
+        c.fillStyle = '#071910';
+        c.fillRect(0, 0, state.cssW, g.height);
+
         // All markings drawn in pitch meters: y-up, so the canvas y axis is flipped.
         c.save();
         c.translate(-g.bounds.minX * s, g.bounds.maxY * s);
         c.scale(s, -s);
 
-        c.fillStyle = '#0b3d20';
-        c.fillRect(0, 0, pitch[0], pitch[1]);
-        c.strokeStyle = '#d7e6dd';
-        c.lineWidth = 0.14;
-        const [L, W] = pitch;
+        // Outer turf apron slightly darker than the playing surface.
+        const apron = 2.4;
+        c.fillStyle = '#0d331e';
+        c.beginPath();
+        c.roundRect(-apron, -apron, L + 2 * apron, W + 2 * apron, 1.4);
+        c.fill();
+
+        // Playing surface with alternating mowed grass stripes.
+        const stripes = 12;
+        const stripeW = L / stripes;
+        for (let i = 0; i < stripes; i++) {
+          c.fillStyle = i % 2 === 0 ? '#14582f' : '#186637';
+          c.fillRect(i * stripeW, 0, stripeW + 0.03, W);
+        }
+
+        // Subtle stadium-light vignette so the pitch has depth without reducing marker contrast.
+        const vig = c.createRadialGradient(L / 2, W / 2, Math.min(L, W) * 0.25, L / 2, W / 2, Math.max(L, W) * 0.72);
+        vig.addColorStop(0, 'rgba(255,255,255,0.045)');
+        vig.addColorStop(0.65, 'rgba(0,0,0,0.0)');
+        vig.addColorStop(1, 'rgba(0,0,0,0.18)');
+        c.fillStyle = vig;
+        c.fillRect(0, 0, L, W);
+
+        // Crisp pitch lines (format-aware: 11v11, 9v9, 7v7, 5v5).
+        const lineW = Math.max(0.14, 1.35 / s);
+        c.strokeStyle = 'rgba(236, 247, 240, 0.88)';
+        c.fillStyle = 'rgba(236, 247, 240, 0.92)';
+        c.lineWidth = lineW;
+        c.lineJoin = 'round';
+        c.lineCap = 'round';
+
+        // Outer touchlines & goal lines.
         c.strokeRect(0, 0, L, W);
+        // Halfway line.
         c.beginPath();
         c.moveTo(L / 2, 0);
         c.lineTo(L / 2, W);
         c.stroke();
+
+        // Center circle & center spot.
+        if (m.has_center_circle !== false && m.center_circle_radius_m > 0) {
+          c.beginPath();
+          c.arc(L / 2, W / 2, m.center_circle_radius_m, 0, Math.PI * 2);
+          c.stroke();
+        }
         c.beginPath();
-        c.arc(L / 2, W / 2, 9.15, 0, Math.PI * 2);
-        c.stroke();
-        c.beginPath();
-        c.arc(L / 2, W / 2, 0.3, 0, Math.PI * 2);
-        c.fillStyle = '#d7e6dd';
+        c.arc(L / 2, W / 2, Math.max(0.28, 2.2 / s), 0, Math.PI * 2);
         c.fill();
 
-        const arc = Math.acos(5.5 / 9.15); // penalty arc: the part of the circle outside the box
+        const boxD = Number(m.penalty_area_depth_m) || 16.5;
+        const boxW = Math.min(W, Number(m.penalty_area_width_m) || 40.32);
+        const goalAreaD = Number(m.goal_area_depth_m) || 5.5;
+        const goalAreaW = Math.min(W, Number(m.goal_area_width_m) || 18.32);
+        const spotDist = Number(m.penalty_spot_distance_m) || 11.0;
+        const arcR = Number(m.penalty_arc_radius_m) || 9.15;
+        const goalW = Number(m.goal_width_m) || 7.32;
+        const goalD = 2.0;
+        const cosArg = Math.max(-1, Math.min(1, (boxD - spotDist) / Math.max(0.01, arcR)));
+        const hasArc = m.has_penalty_arc !== false && boxD > spotDist && Math.abs(cosArg) < 1;
+        const arcAngle = hasArc ? Math.acos(cosArg) : 0;
+
         for (const side of [0, 1]) {
           const sign = side === 0 ? 1 : -1;
           const goalX = side === 0 ? 0 : L;
-          const spotX = side === 0 ? 11 : L - 11;
-          c.strokeRect(Math.min(goalX, goalX + sign * 16.5), W / 2 - 20.16, 16.5, 40.32);
-          c.strokeRect(Math.min(goalX, goalX + sign * 5.5), W / 2 - 9.16, 5.5, 18.32);
-          c.beginPath();
-          c.arc(spotX, W / 2, 0.3, 0, Math.PI * 2);
-          c.fill();
-          c.beginPath();
-          if (side === 0) {
-            c.arc(spotX, W / 2, 9.15, -arc, arc);
-          } else {
-            c.arc(spotX, W / 2, 9.15, Math.PI - arc, Math.PI + arc);
+          const spotX = side === 0 ? spotDist : L - spotDist;
+
+          // Penalty box.
+          c.strokeRect(Math.min(goalX, goalX + sign * boxD), W / 2 - boxW / 2, boxD, boxW);
+          // Goal area (6-yard box).
+          if (m.has_goal_area !== false && goalAreaD > 0 && goalAreaW > 0) {
+            c.strokeRect(Math.min(goalX, goalX + sign * goalAreaD), W / 2 - goalAreaW / 2, goalAreaD, goalAreaW);
           }
-          c.stroke();
-          // goal frame, just outside the line
-          c.strokeRect(side === 0 ? -2 : L, W / 2 - 3.66, 2, 7.32);
-          const corners = [
-            [0, 0, 0, Math.PI / 2],
-            [L, 0, Math.PI / 2, Math.PI],
-            [L, W, Math.PI, (3 * Math.PI) / 2],
-            [0, W, (3 * Math.PI) / 2, 2 * Math.PI],
-          ];
-          for (const [cx, cy, from, to] of corners) {
+          // Penalty spot.
+          c.beginPath();
+          c.arc(spotX, W / 2, Math.max(0.25, 2.0 / s), 0, Math.PI * 2);
+          c.fill();
+          // Penalty arc.
+          if (hasArc) {
             c.beginPath();
-            c.arc(cx, cy, 1, from, to);
+            if (side === 0) c.arc(spotX, W / 2, arcR, -arcAngle, arcAngle);
+            else c.arc(spotX, W / 2, arcR, Math.PI - arcAngle, Math.PI + arcAngle);
             c.stroke();
           }
+
+          // Goal frame + subtle net crosshatching outside the goal line.
+          const gx = side === 0 ? -goalD : L;
+          const gy = W / 2 - goalW / 2;
+          c.save();
+          c.fillStyle = 'rgba(226, 240, 232, 0.12)';
+          c.fillRect(gx, gy, goalD, goalW);
+          c.strokeStyle = 'rgba(226, 240, 232, 0.24)';
+          c.lineWidth = Math.max(0.07, 0.7 / s);
+          c.beginPath();
+          const meshStep = 0.65;
+          for (let my = gy + meshStep; my < gy + goalW; my += meshStep) {
+            c.moveTo(gx, my);
+            c.lineTo(gx + goalD, my);
+          }
+          for (let mx = gx + meshStep; mx < gx + goalD; mx += meshStep) {
+            c.moveTo(mx, gy);
+            c.lineTo(mx, gy + goalW);
+          }
+          c.stroke();
+          c.strokeStyle = 'rgba(248, 250, 252, 0.92)';
+          c.lineWidth = Math.max(0.18, 1.8 / s);
+          c.strokeRect(gx, gy, goalD, goalW);
+          // Bright goalposts on the goal line.
+          c.fillStyle = '#f8fafc';
+          for (const py of [gy, gy + goalW]) {
+            c.beginPath();
+            c.arc(goalX, py, Math.max(0.22, 2.0 / s), 0, Math.PI * 2);
+            c.fill();
+          }
+          c.restore();
+        }
+
+        // Corner arcs (1 m radius).
+        const corners = [
+          [0, 0, 0, Math.PI / 2],
+          [L, 0, Math.PI / 2, Math.PI],
+          [L, W, Math.PI, (3 * Math.PI) / 2],
+          [0, W, (3 * Math.PI) / 2, 2 * Math.PI],
+        ];
+        for (const [cx, cy, from, to] of corners) {
+          c.beginPath();
+          c.arc(cx, cy, 1.0, from, to);
+          c.stroke();
         }
         c.restore();
         state.pitchCanvas = layer;
@@ -842,11 +969,6 @@
       }
 
       function drawAttackArrows(frame) {
-        // One arrow per team, drawn inside the goal mouth that team DEFENDS and pointing the way it attacks -
-        // the defended end is where a team lines up, and the arrow leaves it. The payload's ``attack`` carries
-        // one [team0, team1] direction pair per period (+1 = toward +x) and the frame the second period starts
-        // on, measured by dashboard/replay.roles_and_attack from the same orientations the event detector uses;
-        // a payload from before that existed has no ``attack`` and simply draws nothing.
         const attack = state.data.attack;
         if (!attack || !attack.directions || !attack.directions.length) return;
         let period = 0;
@@ -855,80 +977,298 @@
         if (!pair) return;
         const g = geometry();
         const pitch = state.data.pitch;
-        const y = pitch[1] / 2;
+        const y = g.y(pitch[1] / 2);
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
         for (let team = 0; team < pair.length; team++) {
           const dir = pair[team];
           if (!dir) continue;
           const color = teamColor(team);
-          const start = dir > 0 ? 2.0 : pitch[0] - 2.0;
-          const end = dir > 0 ? 10.0 : pitch[0] - 10.0;
+          const baseX = dir > 0 ? g.x(4.2) : g.x(pitch[0] - 4.2);
+          const chev = Math.max(5.5, 1.35 * g.scale);
           ctx.strokeStyle = color;
-          ctx.fillStyle = color;
-          ctx.lineWidth = 2.5;
+          ctx.lineWidth = Math.max(2.0, 0.28 * g.scale);
+          for (let k = 0; k < 2; k++) {
+            const ox = baseX + dir * k * (chev * 0.85);
+            ctx.globalAlpha = k === 0 ? 0.45 : 0.82;
+            ctx.beginPath();
+            ctx.moveTo(ox - dir * chev * 0.65, y - chev * 0.72);
+            ctx.lineTo(ox + dir * chev * 0.25, y);
+            ctx.lineTo(ox - dir * chev * 0.65, y + chev * 0.72);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      function cameraAimAt(frame, frac) {
+        const aims = state.data.aim;
+        if (!aims || !aims.length) return null;
+        const index = Math.min(frame, aims.length - 1);
+        const next = aims[Math.min(index + 1, aims.length - 1)];
+        const a = aims[index] || next;
+        if (!a) return null;
+        if (next && frac > 0) {
+          return [a[0] + (next[0] - a[0]) * frac, a[1] + (next[1] - a[1]) * frac];
+        }
+        return a;
+      }
+
+      function cameraFovAt(frame, frac) {
+        const fov = state.cameraFov;
+        if (!fov || !fov.count || !fov.data) return null;
+        const pos = Math.max(0, (frame + frac) / fov.stride);
+        const i0 = Math.min(fov.count - 1, Math.floor(pos));
+        const i1 = Math.min(fov.count - 1, i0 + 1);
+        const t = i0 === i1 ? 0 : pos - i0;
+        const d = fov.data;
+        const o0 = i0 * 8;
+        const o1 = i1 * 8;
+        const pts = [];
+        for (let k = 0; k < 4; k++) {
+          const x0 = d[o0 + k * 2];
+          const y0 = d[o0 + k * 2 + 1];
+          const x1 = d[o1 + k * 2];
+          const y1 = d[o1 + k * 2 + 1];
+          if (!Number.isFinite(x0) || !Number.isFinite(y0)) return null;
+          pts.push([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t]);
+        }
+        return pts; // [BL, BR, TR, TL] in pitch meters
+      }
+
+      function drawCameraFov(frame, frac) {
+        if (!state.showFov) return;
+        const cam = state.data.camera;
+        if (!cam) return;
+        const g = geometry();
+        const cx = g.x(cam[0]);
+        const cy = g.y(cam[1]);
+        const aim = cameraAimAt(frame, frac);
+        const exact = cameraFovAt(frame, frac);
+        const [L, W] = state.data.pitch;
+
+        ctx.save();
+        if (exact) {
+          const [bl, br, tr, tl] = exact.map(([px, py]) => [g.x(px), g.y(py)]);
+          const midFarX = 0.5 * (tl[0] + tr[0]);
+          const midFarY = 0.5 * (tl[1] + tr[1]);
+
+          // Faint sight-ray fan from the camera lens to the near frame edge (BL..BR).
+          const nearGrad = ctx.createLinearGradient(cx, cy, 0.5 * (bl[0] + br[0]), 0.5 * (bl[1] + br[1]));
+          nearGrad.addColorStop(0, 'rgba(56, 189, 248, 0.14)');
+          nearGrad.addColorStop(1, 'rgba(56, 189, 248, 0.05)');
+          ctx.fillStyle = nearGrad;
           ctx.beginPath();
-          ctx.moveTo(g.x(start), g.y(y));
-          ctx.lineTo(g.x(end), g.y(y));
-          ctx.stroke();
-          const head = 1.9; // meters
-          ctx.beginPath();
-          ctx.moveTo(g.x(end), g.y(y));
-          ctx.lineTo(g.x(end - dir * head), g.y(y - head * 0.75));
-          ctx.lineTo(g.x(end - dir * head), g.y(y + head * 0.75));
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(bl[0], bl[1]);
+          ctx.lineTo(br[0], br[1]);
           ctx.closePath();
           ctx.fill();
+
+          // Main illuminated ground footprint [BL, BR, TR, TL] showing what is actually in frame.
+          const grad = ctx.createLinearGradient(cx, cy, midFarX, midFarY);
+          grad.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+          grad.addColorStop(0.55, 'rgba(56, 189, 248, 0.13)');
+          grad.addColorStop(1, 'rgba(56, 189, 248, 0.03)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(bl[0], bl[1]);
+          ctx.lineTo(br[0], br[1]);
+          ctx.lineTo(tr[0], tr[1]);
+          ctx.lineTo(tl[0], tl[1]);
+          ctx.closePath();
+          ctx.fill();
+
+          // Subtle near-frame & far-frame boundary strokes.
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.42)';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(bl[0], bl[1]);
+          ctx.lineTo(br[0], br[1]);
+          ctx.moveTo(tl[0], tl[1]);
+          ctx.lineTo(tr[0], tr[1]);
+          ctx.stroke();
+
+          // Left and right frustum side rays from the lens out through the frame corners.
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.52)';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(bl[0], bl[1]);
+          ctx.lineTo(tl[0], tl[1]);
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(br[0], br[1]);
+          ctx.lineTo(tr[0], tr[1]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (aim) {
+          // Fallback approximate wedge when calibration polygons are unavailable.
+          const ax = g.x(aim[0]);
+          const ay = g.y(aim[1]);
+          const heading = Math.atan2(ay - cy, ax - cx);
+          const halfFov = (24 * Math.PI) / 180;
+          const reach = Math.hypot(L, W) * 0.9 * g.scale;
+          const lx = cx + Math.cos(heading - halfFov) * reach;
+          const ly = cy + Math.sin(heading - halfFov) * reach;
+          const rx = cx + Math.cos(heading + halfFov) * reach;
+          const ry = cy + Math.sin(heading + halfFov) * reach;
+          const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, reach);
+          grad.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
+          grad.addColorStop(0.6, 'rgba(56, 189, 248, 0.10)');
+          grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(lx, ly);
+          ctx.arc(cx, cy, reach, heading - halfFov, heading + halfFov);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+          ctx.lineWidth = 1.15;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(lx, ly);
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(rx, ry);
+          ctx.stroke();
+          ctx.setLineDash([]);
         }
+
+        // Delicate center sightline & aim focus ring on the pitch.
+        if (aim) {
+          const ax = g.x(aim[0]);
+          const ay = g.y(aim[1]);
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(ax, ay);
+          ctx.stroke();
+
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.arc(ax, ay, Math.max(3.5, 0.55 * g.scale), 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
       function drawCamera(frame, frac) {
-        // The tracked camera, drawn as a small cartoon at its own ground position: the icon is turned to face
-        // the point the gimbal was aimed at, so the direction the real camera pointed is readable on the pitch
-        // at a glance. This replaced the old aim dot and direction line - the icon carries both facts (where
-        // the camera is and where it looks), and the aim point is not marked anywhere else.
+        // Sleek top-down broadcast mast/gimbal camera icon rotated smoothly toward the live aim point.
         const cam = state.data.camera;
-        const aims = state.data.aim;
-        if (!cam || !aims || !aims.length) return;
-        const index = Math.min(frame, aims.length - 1);
-        const next = aims[Math.min(index + 1, aims.length - 1)];
-        let aim = aims[index] || next;
-        if (aim && next && frac > 0) {
-          // Interpolated like the players: the aim advances between analysis samples at the source's own rate.
-          aim = [aim[0] + (next[0] - aim[0]) * frac, aim[1] + (next[1] - aim[1]) * frac];
-        }
+        if (!cam) return;
+        const aim = cameraAimAt(frame, frac);
         const g = geometry();
         const x = g.x(cam[0]);
         const y = g.y(cam[1]);
-        const u = Math.max(7, g.scale); // the icon's unit: on a 1000 px pitch this is ~9 px per meter
-        const ink = 'rgba(15,23,42,0.85)';
+        const u = Math.max(8, Math.min(13, g.scale * 1.05));
+        const angle = aim ? Math.atan2(g.y(aim[1]) - y, g.x(aim[0]) - x) : -Math.PI / 2;
+
         ctx.save();
         ctx.translate(x, y);
-        if (aim) ctx.rotate(Math.atan2(g.y(aim[1]) - y, g.x(aim[0]) - x));
+
+        // Soft ambient shadow on the sideline apron.
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+        ctx.beginPath();
+        ctx.ellipse(0, 0.22 * u, 1.35 * u, 1.15 * u, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tripod mast base: 3 subtle splayed legs + metallic mast collar (stationary under the panning head).
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.72)';
+        ctx.lineWidth = Math.max(1.4, 0.18 * u);
+        ctx.lineCap = 'round';
+        for (let i = 0; i < 3; i++) {
+          const legA = (i * 2 * Math.PI) / 3 + Math.PI / 6;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(Math.cos(legA) * 1.18 * u, Math.sin(legA) * 1.18 * u);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.75)';
         ctx.lineWidth = Math.max(1, 0.12 * u);
-        ctx.strokeStyle = ink;
-        ctx.fillStyle = CAMERA_COLOR;
-        // viewfinder bump on the back of the body, so "forward" needs no guesswork
         ctx.beginPath();
-        ctx.roundRect(-0.62 * u, -0.98 * u, 0.44 * u, 0.44 * u, 0.1 * u);
+        ctx.arc(0, 0, 0.58 * u, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-        // body
+
+        // Rotating gimbal camera head facing the aim point (+x in local coordinates).
+        ctx.rotate(angle);
+
+        // Gimbal side yoke arms.
+        ctx.fillStyle = '#475569';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = Math.max(0.9, 0.1 * u);
+        for (const sy of [-0.66, 0.46]) {
+          ctx.beginPath();
+          ctx.roundRect(-0.55 * u, sy * u, 0.9 * u, 0.2 * u, 0.08 * u);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Matte-box / flared lens hood pointing forward.
         ctx.beginPath();
-        ctx.roundRect(-0.95 * u, -0.62 * u, 1.5 * u, 1.24 * u, 0.24 * u);
+        ctx.moveTo(0.45 * u, -0.34 * u);
+        ctx.lineTo(1.12 * u, -0.56 * u);
+        ctx.lineTo(1.12 * u, 0.56 * u);
+        ctx.lineTo(0.45 * u, 0.34 * u);
+        ctx.closePath();
+        ctx.fillStyle = '#0f172a';
+        ctx.fill();
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = Math.max(0.9, 0.11 * u);
+        ctx.stroke();
+
+        // Optical glass element inside the hood with cyan reflection + specular glint.
+        const lensGrad = ctx.createLinearGradient(0.75 * u, -0.35 * u, 1.05 * u, 0.35 * u);
+        lensGrad.addColorStop(0, '#bae6fd');
+        lensGrad.addColorStop(0.45, '#38bdf8');
+        lensGrad.addColorStop(1, '#0369a1');
+        ctx.fillStyle = lensGrad;
+        ctx.beginPath();
+        ctx.roundRect(0.86 * u, -0.36 * u, 0.2 * u, 0.72 * u, 0.08 * u);
+        ctx.fill();
+
+        // Sleek chamfered camera chassis with metallic bevel gradient.
+        const bodyGrad = ctx.createLinearGradient(-0.95 * u, -0.55 * u, 0.55 * u, 0.55 * u);
+        bodyGrad.addColorStop(0, '#334155');
+        bodyGrad.addColorStop(0.5, '#1e293b');
+        bodyGrad.addColorStop(1, '#0f172a');
+        ctx.fillStyle = bodyGrad;
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = Math.max(1.0, 0.11 * u);
+        ctx.beginPath();
+        ctx.roundRect(-0.92 * u, -0.52 * u, 1.44 * u, 1.04 * u, 0.24 * u);
         ctx.fill();
         ctx.stroke();
-        // lens barrel and glass, facing the aim
+
+        // Top accent stripe / grip detail.
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+        ctx.lineWidth = Math.max(0.8, 0.09 * u);
         ctx.beginPath();
-        ctx.roundRect(0.5 * u, -0.26 * u, 0.4 * u, 0.52 * u, 0.08 * u);
-        ctx.fill();
+        ctx.moveTo(-0.56 * u, -0.24 * u);
+        ctx.lineTo(0.18 * u, -0.24 * u);
+        ctx.moveTo(-0.56 * u, 0.24 * u);
+        ctx.lineTo(0.18 * u, 0.24 * u);
         ctx.stroke();
+
+        // Live tally LED on rear deck (glowing red when playing, muted slate when paused).
+        const tallyColor = state.playing ? '#ef4444' : '#64748b';
+        if (state.playing) {
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+          ctx.beginPath();
+          ctx.arc(-0.62 * u, 0, 0.28 * u, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = tallyColor;
         ctx.beginPath();
-        ctx.arc(0.95 * u, 0, 0.3 * u, 0, Math.PI * 2);
-        ctx.fillStyle = BALL_COLOR;
+        ctx.arc(-0.62 * u, 0, 0.13 * u, 0, Math.PI * 2);
         ctx.fill();
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(0.95 * u, 0, 0.13 * u, 0, Math.PI * 2);
-        ctx.fillStyle = ink;
-        ctx.fill();
+
         ctx.restore();
       }
 
@@ -957,10 +1297,16 @@
           }
         }
 
+        // Camera field-of-view cone under the trails & players so the live visible turf reads at a glance.
+        drawCameraFov(frame, frac);
+
         if (state.trails) {
           const trailFrames = TRAIL_SECONDS * fps;
           const fromFrame = Math.max(0, frame - trailFrames);
           const trailPlayers = playersInRange(fromFrame, frame);
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
           for (const player of trailPlayers) {
             if (state.selected !== null && player.track_id !== state.selected) continue;
             const meta = state.index[player.index_in_list];
@@ -971,48 +1317,72 @@
               if (p) points.push(p);
             }
             if (points.length < 2) continue;
+            ctx.strokeStyle = teamColor(player.team);
             for (let i = 1; i < points.length; i++) {
-              const alpha = 0.05 + 0.5 * (i / points.length);
-              ctx.strokeStyle = teamColor(player.team);
-              ctx.globalAlpha = alpha;
-              ctx.lineWidth = 1.6;
+              const fracTrail = i / (points.length - 1);
+              ctx.globalAlpha = 0.06 + 0.48 * fracTrail * fracTrail;
+              ctx.lineWidth = 0.8 + 2.0 * fracTrail;
               ctx.beginPath();
               ctx.moveTo(g.x(points[i - 1][0]), g.y(points[i - 1][1]));
               ctx.lineTo(g.x(points[i][0]), g.y(points[i][1]));
               ctx.stroke();
             }
-            ctx.globalAlpha = 1;
           }
+          ctx.restore();
         }
 
-        // The camera, under the players: a cartoon at its ground position, turned toward the aim point.
-        drawCamera(frame, frac);
-
-        const radius = Math.max(4.0, 0.85 * g.scale);
         drawAttackArrows(frame);
+
+        const radius = Math.max(4.5, 0.92 * g.scale);
         const markerPlayers = playersInRange(frame, frame);
         for (const player of markerPlayers) {
           const p = positionOf(player, frame, frac);
           if (!p) continue;
           const px = g.x(p[0]);
           const py = g.y(p[1]);
-          const dim = state.selected !== null && player.track_id !== state.selected;
-          ctx.globalAlpha = dim ? 0.45 : 1;
+          const isSelected = player.track_id === state.selected;
+          const dim = state.selected !== null && !isSelected;
+          ctx.save();
+          ctx.globalAlpha = dim ? 0.35 : 1;
+
+          if (isSelected) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+            ctx.beginPath();
+            ctx.arc(px, py, radius + 5.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+          ctx.beginPath();
+          ctx.ellipse(px, py + radius * 0.34, radius * 0.96, radius * 0.78, 0, 0, Math.PI * 2);
+          ctx.fill();
+
           ctx.beginPath();
           ctx.arc(px, py, radius, 0, Math.PI * 2);
           ctx.fillStyle = teamColor(player.team);
           ctx.fill();
-          ctx.lineWidth = player.track_id === state.selected ? 3 : 1.4;
-          ctx.strokeStyle = player.track_id === state.selected ? '#ffffff' : 'rgba(15,23,42,0.85)';
+          const sheen = ctx.createRadialGradient(
+            px - radius * 0.32,
+            py - radius * 0.32,
+            radius * 0.08,
+            px,
+            py,
+            radius
+          );
+          sheen.addColorStop(0, 'rgba(255,255,255,0.28)');
+          sheen.addColorStop(0.55, 'rgba(255,255,255,0.0)');
+          sheen.addColorStop(1, 'rgba(0,0,0,0.20)');
+          ctx.fillStyle = sheen;
+          ctx.fill();
+
+          ctx.lineWidth = isSelected ? 2.6 : 1.5;
+          ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(15,23,42,0.88)';
           ctx.stroke();
 
-          // Role color-coding (referee / goalkeeper): a fixed-color ring around the marker, so the roles are
-          // readable without text and without trusting the kit descriptor, which the real keepers occasionally
-          // fool. The legend names both colors when the payload carries any role.
           const roleColor = player.role ? ROLE_COLORS[player.role.role] : null;
           if (roleColor) {
             ctx.beginPath();
-            ctx.arc(px, py, radius + 2.4, 0, Math.PI * 2);
+            ctx.arc(px, py, radius + 2.8, 0, Math.PI * 2);
             ctx.strokeStyle = roleColor;
             ctx.lineWidth = 2.2;
             ctx.stroke();
@@ -1020,22 +1390,25 @@
 
           const text = textFor(player);
           if (text) {
-            ctx.fillStyle = markerTextColor(player.team);
-            ctx.font = `bold ${Math.max(9, radius)}px sans-serif`;
+            const textColor = markerTextColor(player.team);
+            ctx.font = `700 ${Math.max(9, Math.round(radius * 1.05))}px system-ui, -apple-system, sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(text, px, py + 0.5);
+            ctx.fillStyle = textColor === '#ffffff' ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)';
+            ctx.fillText(text, px, py + 1.2);
+            ctx.fillStyle = textColor;
+            ctx.fillText(text, px, py + 0.4);
           }
-          if (player.track_id === state.selected) {
+          if (isSelected) {
             const label = labelFor(player);
-            ctx.font = 'bold 12px sans-serif';
-            const width = ctx.measureText(label).width + 12;
-            const ly = Math.max(14, py - radius - 22);
-            ctx.fillStyle = 'rgba(15,23,42,0.9)';
+            ctx.font = '600 11.5px system-ui, -apple-system, sans-serif';
+            const width = ctx.measureText(label).width + 14;
+            const ly = Math.max(14, py - radius - 24);
+            ctx.fillStyle = 'rgba(15,23,42,0.92)';
             ctx.beginPath();
-            ctx.roundRect(px - width / 2, ly, width, 18, 5);
+            ctx.roundRect(px - width / 2, ly, width, 19, 6);
             ctx.fill();
-            ctx.strokeStyle = '#ffffff';
+            ctx.strokeStyle = 'rgba(255,255,255,0.9)';
             ctx.lineWidth = 1;
             ctx.stroke();
             ctx.fillStyle = '#ffffff';
@@ -1043,8 +1416,11 @@
             ctx.textBaseline = 'middle';
             ctx.fillText(label, px, ly + 9.5);
           }
-          ctx.globalAlpha = 1;
+          ctx.restore();
         }
+
+        // Camera icon sits cleanly on the sideline apron over its FOV cone.
+        drawCamera(frame, frac);
 
         // the ball the scan tracked, when the payload carries it: a drawn football on a frame where a detector
         // saw it, a dashed ring where the position is only a short forecast across a missed frame. Drawn after
@@ -1055,7 +1431,12 @@
         if (ball) {
           const bx = g.x(ball[0]);
           const by = g.y(ball[1]);
-          const ballRadius = Math.max(6.0, 1.2 * g.scale);
+          const ballRadius = Math.max(6.0, 1.18 * g.scale);
+          ctx.save();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+          ctx.beginPath();
+          ctx.ellipse(bx, by + ballRadius * 0.35, ballRadius * 0.95, ballRadius * 0.72, 0, 0, Math.PI * 2);
+          ctx.fill();
           if (ball[2]) {
             drawSoccerBall(bx, by, ballRadius);
           } else {
@@ -1063,10 +1444,11 @@
             ctx.arc(bx, by, ballRadius, 0, Math.PI * 2);
             ctx.setLineDash([ballRadius * 0.55, ballRadius * 0.4]);
             ctx.strokeStyle = BALL_COLOR;
-            ctx.lineWidth = Math.max(1.5, ballRadius * 0.2);
+            ctx.lineWidth = Math.max(1.6, ballRadius * 0.22);
             ctx.stroke();
             ctx.setLineDash([]);
           }
+          ctx.restore();
         }
         clock.textContent = clockText(t);
         if (document.activeElement !== scrub) scrub.value = String(t);
@@ -1748,9 +2130,9 @@
                 return;
               }
               // Keep the rolling buffer bounded so long matches never hit QuotaExceededError.
-              if (sourceBuffer.buffered.length > 0 && footageVideo.currentTime - sourceBuffer.buffered.start(0) > 15) {
+              if (sourceBuffer.buffered.length > 0 && footageVideo.currentTime - sourceBuffer.buffered.start(0) > 25) {
                 try {
-                  sourceBuffer.remove(sourceBuffer.buffered.start(0), footageVideo.currentTime - 10);
+                  sourceBuffer.remove(sourceBuffer.buffered.start(0), footageVideo.currentTime - 15);
                   return;
                 } catch {}
               }
@@ -2281,6 +2663,10 @@
         state.trails = event.target.checked;
         draw();
       });
+      document.getElementById('fov').addEventListener('change', (event) => {
+        state.showFov = event.target.checked;
+        draw();
+      });
       document.getElementById('heat').addEventListener('change', (event) => {
         state.heat = event.target.value;
         rebuildHeatIfNeeded();
@@ -2470,6 +2856,19 @@
           }
         }
         state.seekSeq = seekSeq;
+        const fovPayload = args.camera_fov || null;
+        const fovKey = fovPayload ? `${fovPayload.stride}:${fovPayload.count}:${(fovPayload.polygons || '').slice(0, 24)}` : '';
+        if (fovKey !== state.cameraFovKey) {
+          state.cameraFovKey = fovKey;
+          state.cameraFov = decodeCameraFov(fovPayload);
+        }
+        const markingsPayload = args.pitch_markings || null;
+        const markingsKey = markingsPayload ? JSON.stringify(markingsPayload) : '';
+        if (markingsKey !== state.markingsKey) {
+          state.markingsKey = markingsKey;
+          state.markings = markingsPayload;
+          if (state.data) buildPitchCanvas();
+        }
         showFootage();
         const url = args.data_url || '';
         if (url && url !== state.loadedUrl) {

@@ -317,3 +317,45 @@ def test_saved_segment_and_add_segment_ignore_foreign_match_segments(tmp_path):
     lib.add_segment("match_b", str(s2))
     lib.add_segment("match_b", str(s2))
     assert len(lib.load("match_b").segments) == 1
+
+
+# --- camera_fov_polygons -------------------------------------------------------------------------------------
+
+
+def test_camera_fov_polygons_narrows_with_zoom_and_clamps_horizon():
+    from soccer_analytics.geometry.pitch_calibration import camera_fov_polygons
+
+    # Camera at (50, -5, 4) looking +Y (across pitch) tilted down ~15 degrees.
+    # Camera frame: +x -> +X (right), +y -> -Z (down), +z -> +Y (forward).
+    tilt = np.radians(15.0)
+    r_cam_to_world = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, -np.sin(tilt), np.cos(tilt)],
+            [0.0, -np.cos(tilt), -np.sin(tilt)],
+        ],
+        dtype=np.float64,
+    )
+    cal = PitchCalibration(
+        position=np.array([50.0, -5.0, 4.0]),
+        base_rotation=r_cam_to_world,
+        focal_scale=1.0,
+        aspect=9 / 16,
+        rms_error_m=0.3,
+        residuals_m=(0.3, 0.3, 0.3, 0.3),
+    )
+    q = np.broadcast_to(np.eye(3), (4, 3, 3)).copy()
+    # Frame 0..1 wide (f=0.7), frame 2..3 zoomed in (f=1.4).
+    focal = np.array([0.7, 0.7, 1.4, 1.4], dtype=np.float64)
+    polys, step = camera_fov_polygons(cal, q, focal, pitch_length_m=100.0, pitch_width_m=64.0, stride=2)
+    assert step == 2
+    assert polys.shape == (2, 4, 2)
+    assert np.isfinite(polys).all()
+    # Both BL and BR sit symmetrically across x=50 and in front of the camera (y > -5).
+    wide_bl, wide_br, wide_tr, wide_tl = polys[0]
+    zoom_bl, zoom_br, zoom_tr, zoom_tl = polys[1]
+    assert wide_bl[0] < 50.0 < wide_br[0]
+    assert wide_bl[1] > -5.0 and wide_br[1] > -5.0
+    # Zooming in narrows the ground footprint horizontally (BR_x - BL_x and TR_x - TL_x).
+    assert (zoom_br[0] - zoom_bl[0]) < (wide_br[0] - wide_bl[0])
+    assert (zoom_tr[0] - zoom_tl[0]) < (wide_tr[0] - wide_tl[0])

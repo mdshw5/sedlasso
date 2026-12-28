@@ -27,7 +27,7 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -141,6 +141,7 @@ from soccer_analytics.geometry.pitch_calibration import (
     MIN_REFERENCE_CLICKS,
     PitchCalibration,
     calibrate,
+    camera_fov_polygons,
     diagnose_fit,
     format_scale_note,
 )
@@ -391,6 +392,8 @@ def replay_view(
     seek_seq: int = 0,
     ack_tag_seq: int = 0,
     ack_delete_seq: int = 0,
+    camera_fov: dict | None = None,
+    pitch_markings: dict | None = None,
 ) -> dict | None:
     """Draw the animated pitch view; playback lives entirely in the browser.
 
@@ -430,6 +433,8 @@ def replay_view(
         seek_seq=int(seek_seq),
         ack_tag_seq=int(ack_tag_seq),
         ack_delete_seq=int(ack_delete_seq),
+        camera_fov=camera_fov,
+        pitch_markings=pitch_markings,
         key=key,
         default=None,
     )
@@ -1381,6 +1386,38 @@ def timeline_overlay_payload(
         samples=max(1, min(frame_count, OVERLAY_FALLBACK_SAMPLES)),
     )
     return overlay_payload(samples, (sample["frame"] / fps for sample in samples), mode="interpolate")
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _replay_fov_cached(
+    segment_dir: str,
+    fingerprint: str,
+    pan_model_json: str,
+    calibration_json: str,
+    length_m: float,
+    width_m: float,
+) -> dict | None:
+    """Compact base64 float32 camera FOV polygons for the animated pitch replay."""
+    if not calibration_json:
+        return None
+    segment, q, focal = segment_and_poses_cached(segment_dir, fingerprint, pan_model_json)
+    calibration = PitchCalibration.from_json(json.loads(calibration_json))
+    stride = max(1, len(q) // 5000)
+    polys, step = camera_fov_polygons(
+        calibration,
+        q,
+        focal,
+        pitch_length_m=float(length_m),
+        pitch_width_m=float(width_m),
+        stride=stride,
+    )
+    if polys.size == 0:
+        return None
+    return {
+        "stride": int(step),
+        "count": int(len(polys)),
+        "polygons": base64.b64encode(np.ascontiguousarray(polys, dtype="<f4").tobytes()).decode("ascii"),
+    }
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -2426,6 +2463,22 @@ def replay_section(
             st.session_state["replay_flash"] = ("success", f"Footage stream starting on port {stream_port}.")
 
         st.button("Start the footage stream", key=f"start_stream::{match_id}", on_click=_start_stream)
+    replay_fov = None
+    if calibration is not None and segment_dir is not None and segment_dir.exists():
+        chunks_done = stage_a.completed_chunks(segment_dir)
+        if chunks_done > 0:
+            fov_fp = segment_fingerprint(segment_dir, chunks_done)
+            fov_pan = json.dumps(calibration.pan_model, sort_keys=True) if calibration.pan_model else ""
+            fov_cal = json.dumps(calibration.to_json(), sort_keys=True)
+            replay_fov = _replay_fov_cached(
+                str(segment_dir),
+                fov_fp,
+                fov_pan,
+                fov_cal,
+                float(record.pitch_length_m),
+                float(record.pitch_width_m),
+            )
+    replay_markings = asdict(with_goal_width(markings_for(record.format), record.goal_width_m))
     replay_action = replay_view(
         _replay_media_url(replay_path),
         numbers,
@@ -2443,6 +2496,8 @@ def replay_section(
         seek_seq=seek_seq,
         ack_tag_seq=int(st.session_state.get(f"replay_tag_ack::{match_id}", 0)),
         ack_delete_seq=int(st.session_state.get(f"replay_delete_ack::{match_id}", 0)),
+        camera_fov=replay_fov,
+        pitch_markings=replay_markings,
     )
     # Two gestures write to the event log: a tag from the bar under the pitch (stamped with the playback's own
     # second) and a right-click delete on the strip. Both redraw in the same gesture via a rerun.
