@@ -25,6 +25,7 @@
         padding: 4px 10px;
         cursor: pointer;
         font-size: 13px;
+        touch-action: manipulation;
       }
       #controls button:hover {
         border-color: #6b7280;
@@ -58,6 +59,7 @@
       }
       #controls .group {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 9px;
         padding-left: 9px;
@@ -66,6 +68,12 @@
       #controls .group-title {
         color: #9ca3af;
         font-size: 12px;
+      }
+      #options-toggle {
+        display: none;
+      }
+      #controls-extra {
+        display: contents;
       }
       #panes {
         display: flex;
@@ -77,13 +85,107 @@
          space the pitch column's shorter height leaves (see #tag-bar). */
       #pitch-pane {
         flex: 1 1 45%;
-        min-width: 300px;
+        min-width: 240px;
         display: flex;
         flex-direction: column;
       }
       #footage-pane {
         flex: 1 1 55%;
-        min-width: 260px;
+        min-width: 240px;
+      }
+      /* Compact mobile portrait layout: stack live video directly above the pitch animation with secondary
+         toggles tucked behind an Options button so controls + video + pitch all fit on screen together. */
+      @media (max-width: 720px) {
+        #controls {
+          gap: 5px;
+          padding-bottom: 5px;
+        }
+        #controls button,
+        select {
+          padding: 4px 8px;
+          font-size: 12px;
+        }
+        #scrub {
+          flex: 1 1 120px;
+          min-width: 90px;
+        }
+        #clock {
+          min-width: 54px;
+          font-size: 12px;
+        }
+        #options-toggle {
+          display: inline-block;
+        }
+        #wide {
+          display: none;
+        }
+        #controls-extra {
+          display: none;
+        }
+        body.options-open #controls-extra {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 6px 10px;
+          width: 100%;
+          padding-top: 4px;
+          border-top: 1px solid #1f2937;
+        }
+        #controls .group {
+          padding-left: 0;
+          border-left: 0;
+          gap: 6px 9px;
+        }
+        #panes {
+          flex-direction: column;
+          gap: 6px;
+        }
+        #footage-pane {
+          order: 1;
+          flex: 0 0 auto;
+          width: 100%;
+          min-width: 0;
+        }
+        #pitch-pane {
+          order: 2;
+          flex: 0 0 auto;
+          width: 100%;
+          min-width: 0;
+        }
+        #footage-note:not(.important) {
+          display: none;
+        }
+        #footage-note {
+          font-size: 11px;
+          padding-top: 3px;
+        }
+        #tag-bar {
+          padding: 6px 0 4px;
+          gap: 4px;
+        }
+        #tag-bar button {
+          padding: 4px 7px;
+          font-size: 12px;
+        }
+      }
+      /* Mobile landscape (e.g. phone turned sideways): place video and pitch side by side cleanly. */
+      @media (min-width: 540px) and (max-width: 920px) and (orientation: landscape) {
+        #panes {
+          flex-direction: row;
+          gap: 8px;
+        }
+        #pitch-pane {
+          order: 1;
+          flex: 1 1 46%;
+          width: auto;
+          min-width: 0;
+        }
+        #footage-pane {
+          order: 2;
+          flex: 1 1 54%;
+          width: auto;
+          min-width: 0;
+        }
       }
       /* The "full width" toggle: the pitch column steps aside and the footage spans the page on its own - the
          mode for watching the match itself. The tag bar lives in the pitch column and comes back with it; a
@@ -297,33 +399,36 @@
         <option value="4">4x</option>
         <option value="8">8x</option>
       </select>
-      <label class="toggle"><input id="loop" type="checkbox" /> loop</label>
-      <label class="toggle"><input id="trails" type="checkbox" checked /> trails</label>
-      <label class="toggle" title="Project the camera's real-time field of view onto the pitch"
-        ><input id="fov" type="checkbox" checked /> FOV</label>
-      <label class="toggle" title="Keep the footage on the same second of the match as the animation"
-        ><input id="sync" type="checkbox" checked /> sync footage</label>
       <label class="toggle" title="Match audio (the footage starts muted: browsers block sound until asked)"
         ><input id="sound" type="checkbox" /> sound</label>
-      <span class="group" title="What the footage draws - off by default so review shows the game itself; the pitch markers above are unaffected except that debug also names their tracks">
-        <span class="group-title">footage:</span>
-        <label class="toggle"><input id="ov-pitch" type="checkbox" /> lines</label>
-        <label class="toggle"><input id="ov-boxes" type="checkbox" /> boxes</label>
-        <label class="toggle"><input id="ov-numbers" type="checkbox" /> numbers</label>
-        <label class="toggle"><input id="ov-ball" type="checkbox" /> ball</label>
-        <label class="toggle"><input id="ov-hud" type="checkbox" /> clock</label>
+      <button id="options-toggle" type="button" aria-expanded="false">options &#9662;</button>
+      <span id="controls-extra">
+        <label class="toggle"><input id="loop" type="checkbox" /> loop</label>
+        <label class="toggle"><input id="trails" type="checkbox" checked /> trails</label>
+        <label class="toggle" title="Project the camera's real-time field of view onto the pitch"
+          ><input id="fov" type="checkbox" checked /> FOV</label>
+        <label class="toggle" title="Keep the footage on the same second of the match as the animation"
+          ><input id="sync" type="checkbox" checked /> sync footage</label>
+        <span class="group" title="What the footage draws - off by default so review shows the game itself; the pitch markers above are unaffected except that debug also names their tracks">
+          <span class="group-title">footage:</span>
+          <label class="toggle"><input id="ov-pitch" type="checkbox" /> lines</label>
+          <label class="toggle"><input id="ov-boxes" type="checkbox" /> boxes</label>
+          <label class="toggle"><input id="ov-numbers" type="checkbox" /> numbers</label>
+          <label class="toggle"><input id="ov-ball" type="checkbox" /> ball</label>
+          <label class="toggle"><input id="ov-hud" type="checkbox" /> clock</label>
+          <label class="toggle"
+            title="Session name, frame counter, track ids (on the footage and the pitch markers above) and the notes about what was left out"
+            ><input id="ov-debug" type="checkbox" /> debug</label>
+        </span>
         <label class="toggle"
-          title="Session name, frame counter, track ids (on the footage and the pitch markers above) and the notes about what was left out"
-          ><input id="ov-debug" type="checkbox" /> debug</label>
+          >heat
+          <select id="heat">
+            <option value="off">off</option>
+            <option value="selected">selected</option>
+            <option value="all">all</option>
+          </select>
+        </label>
       </span>
-      <label class="toggle"
-        >heat
-        <select id="heat">
-          <option value="off">off</option>
-          <option value="selected">selected</option>
-          <option value="all">all</option>
-        </select>
-      </label>
       <button
         id="wide"
         title="Show the footage alone at full page width (the pitch comes back on the next click)"
@@ -2354,6 +2459,10 @@
           return;
         }
         const dbg = footageDebugSuffix();
+        const importantNote = Boolean(
+          state.footageError || state.footageRetrying || state.playbackPending || state.footageOverlays.debug
+        );
+        footageNote.classList.toggle('important', importantNote);
         if (state.footageError) {
           footageNote.textContent = 'Could not load the footage - is the stream server running?' + dbg;
           return;
@@ -2440,7 +2549,7 @@
       function resize() {
         if (!state.data) return;
         // The pitch shares the row with the footage pane, so its width is its own pane's, not the page's.
-        state.cssW = Math.max(240, pitchPane.clientWidth - 2);
+        state.cssW = Math.max(180, pitchPane.clientWidth - 2);
         const g = geometry();
         const dpr = window.devicePixelRatio || 1;
         canvas.width = Math.round(state.cssW * dpr);
@@ -2575,6 +2684,15 @@
       }
 
       buildTagBar();
+      const optionsToggleBtn = document.getElementById('options-toggle');
+      if (optionsToggleBtn) {
+        optionsToggleBtn.addEventListener('click', () => {
+          const open = document.body.classList.toggle('options-open');
+          optionsToggleBtn.setAttribute('aria-expanded', String(open));
+          optionsToggleBtn.innerHTML = open ? 'options &#9652;' : 'options &#9662;';
+          requestAnimationFrame(() => Streamlit.setFrameHeight(document.body.scrollHeight + 6));
+        });
+      }
       playBtn.addEventListener('click', () => setPlaying(!state.playing));
       // The layout toggle: one click hands the page to the footage pane alone, and the same click brings the
       // split back. Client-side only, so the jump is instant; a paused pane refetches its still at the new
